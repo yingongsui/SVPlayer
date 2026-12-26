@@ -1,0 +1,500 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/hwdec_mode.dart';
+import '../models/js_script.dart';
+import '../scripts/demo_overlay_script.dart';
+import 'script_io_service.dart';
+
+enum LibrarySortMode {
+  dateDesc('date_desc', 'Date (Newest)'),
+  dateAsc('date_asc', 'Date (Oldest)'),
+  nameAsc('name_asc', 'Name (A-Z)'),
+  nameDesc('name_desc', 'Name (Z-A)'),
+  sizeDesc('size_desc', 'Size (Largest)'),
+  sizeAsc('size_asc', 'Size (Smallest)');
+
+  const LibrarySortMode(this.storageKey, this.label);
+
+  final String storageKey;
+  final String label;
+
+  static LibrarySortMode fromKey(String? key) {
+    for (final mode in LibrarySortMode.values) {
+      if (mode.storageKey == key) return mode;
+    }
+    return LibrarySortMode.dateDesc;
+  }
+}
+
+class AppSettings extends ChangeNotifier {
+  AppSettings._(this._prefs);
+
+  static const _keyCustomExtensions = 'custom_extensions';
+  static const _keyHwdecMode = 'hwdec_mode';
+  static const _keyJsOverlayEnabled = 'js_overlay_enabled';
+  static const _keyGridView = 'media_library_grid_view';
+  static const _keyFolderView = 'media_library_folder_view';
+  static const _keySortMode = 'media_library_sort_mode';
+  static const _keyDisabledScriptIds = 'disabled_script_ids';
+  static const _keyLegacyScriptOverrides = 'js_script_overrides_json';
+  static const _keyInstalledScripts = 'installed_js_scripts_json';
+  static const _keyDefaultScriptsSeeded = 'default_js_scripts_seeded_v1';
+  static const _keyPlaybackPositions = 'playback_positions_json';
+  static const _keyScriptStorage = 'js_script_storage_json';
+
+  static const int _maxSavedPositions = 200;
+
+  /// Built-in common video file extensions (lowercase, without leading dot).
+  static const List<String> defaultExtensions = [
+    'mp4',
+    'mkv',
+    'avi',
+    'mov',
+    'wmv',
+    'flv',
+    'webm',
+    'rmvb',
+    'ts',
+    'm2ts',
+    'mpg',
+    'mpeg',
+    '3gp',
+    'm4v',
+    'vob',
+    'f4v',
+    'asf',
+  ];
+
+  final SharedPreferences _prefs;
+  final List<String> _customExtensions = [];
+  final List<JsScript> _installedScripts = [];
+  final Set<String> _disabledScriptIds = {};
+  final Map<String, int> _playbackPositionsMs = {};
+  final Map<String, dynamic> _scriptStorage = {};
+  Timer? _scriptStorageFlushTimer;
+  HwdecMode _hwdecMode = HwdecMode.autoSafe;
+  bool _jsOverlayEnabled = true;
+  bool _isGridView = false;
+  bool _isFolderView = false;
+  LibrarySortMode _sortMode = LibrarySortMode.dateDesc;
+
+  static Future<AppSettings> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final settings = AppSettings._(prefs);
+    settings._restore();
+    await settings._seedDefaultScriptsIfNeeded();
+    return settings;
+  }
+
+  /// Creates an instance from SharedPreferences (for tests).
+  @visibleForTesting
+  static AppSettings fromPrefs(
+    SharedPreferences prefs, {
+    List<JsScript>? initialScripts,
+  }) {
+    final settings = AppSettings._(prefs);
+    settings._restore();
+    if (initialScripts != null) {
+      settings._installedScripts
+        ..clear()
+        ..addAll(initialScripts);
+    }
+    return settings;
+  }
+
+  void _restore() {
+    final savedCustom = _prefs.getStringList(_keyCustomExtensions) ?? const [];
+    _customExtensions
+      ..clear()
+      ..addAll(savedCustom.map(normalizeExtension).where((e) => e.isNotEmpty));
+
+    final savedDisabled =
+        _prefs.getStringList(_keyDisabledScriptIds) ?? const [];
+    _disabledScriptIds
+      ..clear()
+      ..addAll(savedDisabled);
+
+    _installedScripts.clear();
+    final scriptsRaw = _prefs.getString(_keyInstalledScripts);
+    if (scriptsRaw != null && scriptsRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(scriptsRaw) as List<dynamic>;
+        for (final entry in decoded) {
+          if (entry is Map<String, dynamic>) {
+            _installedScripts.add(JsScript.fromJson(entry));
+          } else if (entry is Map) {
+            _installedScripts
+                .add(JsScript.fromJson(Map<String, dynamic>.from(entry)));
+          }
+        }
+      } catch (_) {
+        // Ignore corrupted script list.
+      }
+    }
+
+    _playbackPositionsMs.clear();
+    final posRaw = _prefs.getString(_keyPlaybackPositions);
+    if (posRaw != null && posRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(posRaw) as Map<String, dynamic>;
+        decoded.forEach((key, value) {
+          if (value is num && value > 0) {
+            _playbackPositionsMs[key] = value.toInt();
+          }
+        });
+      } catch (_) {
+        // Ignore corrupted saved positions map.
+      }
+    }
+
+    _scriptStorage.clear();
+    final storeRaw = _prefs.getString(_keyScriptStorage);
+    if (storeRaw != null && storeRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(storeRaw) as Map<String, dynamic>;
+        _scriptStorage.addAll(decoded);
+      } catch (_) {
+        // Ignore corrupted script storage map.
+      }
+    }
+
+    _hwdecMode = HwdecMode.fromMpvValue(_prefs.getString(_keyHwdecMode));
+    _jsOverlayEnabled = _prefs.getBool(_keyJsOverlayEnabled) ?? true;
+    _isGridView = _prefs.getBool(_keyGridView) ?? false;
+    _isFolderView = _prefs.getBool(_keyFolderView) ?? false;
+    _sortMode = LibrarySortMode.fromKey(_prefs.getString(_keySortMode));
+  }
+
+  /// Copies standalone default script assets into user-managed storage once.
+  /// Once seeded, users may freely edit or delete any script.
+  Future<void> _seedDefaultScriptsIfNeeded() async {
+    final alreadySeeded = _prefs.getBool(_keyDefaultScriptsSeeded) ?? false;
+    if (alreadySeeded) return;
+
+    final legacyOverrides = <String, String>{};
+    final overridesRaw = _prefs.getString(_keyLegacyScriptOverrides);
+    if (overridesRaw != null && overridesRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(overridesRaw) as Map<String, dynamic>;
+        decoded.forEach((k, v) {
+          if (v is String) legacyOverrides[k] = v;
+        });
+      } catch (_) {
+        // Ignore legacy migration errors.
+      }
+    }
+
+    final defaults = await loadDefaultScriptsFromAssets();
+    for (final script in defaults) {
+      if (_installedScripts.any((s) => s.id == script.id)) continue;
+      final overrideSource = legacyOverrides[script.id];
+      _installedScripts.add(
+        overrideSource != null
+            ? script.copyWith(source: overrideSource)
+            : script,
+      );
+    }
+
+    await _saveInstalledScripts();
+    await _prefs.setBool(_keyDefaultScriptsSeeded, true);
+  }
+
+  Future<void> _saveInstalledScripts() async {
+    final encoded = jsonEncode(
+      _installedScripts.map((s) => s.toJson()).toList(),
+    );
+    await _prefs.setString(_keyInstalledScripts, encoded);
+  }
+
+  List<String> get customExtensions => List.unmodifiable(_customExtensions);
+
+  Set<String> get allExtensions => {
+        ...defaultExtensions,
+        ..._customExtensions,
+      };
+
+  HwdecMode get hwdecMode => _hwdecMode;
+
+  bool get jsOverlayEnabled => _jsOverlayEnabled;
+
+  bool get isGridView => _isGridView;
+
+  bool get isFolderView => _isFolderView;
+
+  LibrarySortMode get sortMode => _sortMode;
+
+  List<JsScript> get installedScripts => List.unmodifiable(_installedScripts);
+
+  bool isScriptEnabled(String scriptId) =>
+      !_disabledScriptIds.contains(scriptId);
+
+  List<JsScript> get enabledScripts =>
+      _installedScripts.where((s) => isScriptEnabled(s.id)).toList();
+
+  String getScriptSource(JsScript script) => script.source;
+
+  Future<JsScript> addScript({
+    required String name,
+    required String source,
+    String version = '1.0.0',
+    String description = '',
+    String origin = 'user',
+    String? sourceUrl,
+    String? id,
+  }) async {
+    final meta = ScriptIoService.parseMetadata(source);
+    final resolvedName = name.trim().isNotEmpty
+        ? name.trim()
+        : (meta.name ?? 'Untitled Script');
+    final resolvedVersion = meta.version ?? version;
+    final resolvedDesc = description.trim().isNotEmpty
+        ? description.trim()
+        : (meta.description ?? 'User JS script');
+
+    var resolvedId = id ?? 'user.${DateTime.now().microsecondsSinceEpoch}';
+    if (_installedScripts.any((s) => s.id == resolvedId)) {
+      resolvedId = '$resolvedId.${DateTime.now().microsecondsSinceEpoch}';
+    }
+
+    final script = JsScript(
+      id: resolvedId,
+      name: resolvedName,
+      version: resolvedVersion,
+      description: resolvedDesc,
+      source: source,
+      origin: origin,
+      sourceUrl: sourceUrl,
+    );
+
+    _installedScripts.add(script);
+    await _saveInstalledScripts();
+    notifyListeners();
+    return script;
+  }
+
+  Future<bool> updateScriptSource(String scriptId, String newSource) async {
+    final index = _installedScripts.indexWhere((s) => s.id == scriptId);
+    if (index < 0) return false;
+
+    final existing = _installedScripts[index];
+    final meta = ScriptIoService.parseMetadata(newSource);
+    _installedScripts[index] = existing.copyWith(
+      source: newSource,
+      name: meta.name ?? existing.name,
+      version: meta.version ?? existing.version,
+      description: meta.description ?? existing.description,
+    );
+    await _saveInstalledScripts();
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> deleteScript(String scriptId) async {
+    final index = _installedScripts.indexWhere((s) => s.id == scriptId);
+    if (index < 0) return false;
+    _installedScripts.removeAt(index);
+    _disabledScriptIds.remove(scriptId);
+    await _saveInstalledScripts();
+    await _prefs.setStringList(
+      _keyDisabledScriptIds,
+      _disabledScriptIds.toList(),
+    );
+    notifyListeners();
+    return true;
+  }
+
+  /// Restores any deleted default scripts from standalone app assets.
+  Future<int> restoreDefaultScripts({List<JsScript>? defaultsOverride}) async {
+    final defaults = defaultsOverride ?? await loadDefaultScriptsFromAssets();
+    var restored = 0;
+    for (final script in defaults) {
+      if (_installedScripts.any((s) => s.id == script.id)) continue;
+      _installedScripts.add(script);
+      _disabledScriptIds.remove(script.id);
+      restored++;
+    }
+    if (restored > 0) {
+      await _saveInstalledScripts();
+      await _prefs.setStringList(
+        _keyDisabledScriptIds,
+        _disabledScriptIds.toList(),
+      );
+      notifyListeners();
+    }
+    return restored;
+  }
+
+  Map<String, dynamic> get scriptStorageSnapshot =>
+      Map.unmodifiable(_scriptStorage);
+
+  dynamic getScriptStorageValue(String key) => _scriptStorage[key];
+
+  Future<void> setScriptStorageValue(String key, dynamic value) async {
+    if (key.isEmpty) return;
+    if (value == null) {
+      _scriptStorage.remove(key);
+    } else {
+      _scriptStorage[key] = value;
+    }
+    _scriptStorageFlushTimer?.cancel();
+    _scriptStorageFlushTimer = Timer(
+      const Duration(milliseconds: 300),
+      () => _prefs.setString(_keyScriptStorage, jsonEncode(_scriptStorage)),
+    );
+  }
+
+  @override
+  void dispose() {
+    if (_scriptStorageFlushTimer?.isActive == true) {
+      _scriptStorageFlushTimer!.cancel();
+      _prefs.setString(_keyScriptStorage, jsonEncode(_scriptStorage));
+    }
+    super.dispose();
+  }
+
+  Duration? getPlaybackPosition(String mediaPath) {
+    final ms = _playbackPositionsMs[mediaPath];
+    if (ms == null || ms <= 0) return null;
+    return Duration(milliseconds: ms);
+  }
+
+  Future<void> savePlaybackPosition({
+    required String mediaPath,
+    required Duration position,
+    required Duration duration,
+  }) async {
+    if (mediaPath.isEmpty || duration.inMilliseconds <= 0) return;
+
+    final nearStart = position.inSeconds < 3;
+    final remainingMs = duration.inMilliseconds - position.inMilliseconds;
+    final nearEnd =
+        remainingMs < 5000 || (position.inMilliseconds / duration.inMilliseconds) >= 0.98;
+
+    if (nearStart || nearEnd) {
+      final removed = _playbackPositionsMs.remove(mediaPath) != null;
+      if (removed) {
+        await _prefs.setString(
+          _keyPlaybackPositions,
+          jsonEncode(_playbackPositionsMs),
+        );
+      }
+      return;
+    }
+
+    _playbackPositionsMs.remove(mediaPath);
+    _playbackPositionsMs[mediaPath] = position.inMilliseconds;
+    while (_playbackPositionsMs.length > _maxSavedPositions) {
+      _playbackPositionsMs.remove(_playbackPositionsMs.keys.first);
+    }
+    await _prefs.setString(
+      _keyPlaybackPositions,
+      jsonEncode(_playbackPositionsMs),
+    );
+  }
+
+  Future<void> clearPlaybackPosition(String mediaPath) async {
+    if (_playbackPositionsMs.remove(mediaPath) != null) {
+      await _prefs.setString(
+        _keyPlaybackPositions,
+        jsonEncode(_playbackPositionsMs),
+      );
+    }
+  }
+
+  Future<void> movePlaybackPosition(String oldPath, String newPath) async {
+    final saved = _playbackPositionsMs.remove(oldPath);
+    if (saved == null) return;
+    _playbackPositionsMs[newPath] = saved;
+    await _prefs.setString(
+      _keyPlaybackPositions,
+      jsonEncode(_playbackPositionsMs),
+    );
+  }
+
+  static String normalizeExtension(String raw) {
+    var value = raw.trim().toLowerCase();
+    while (value.startsWith('.')) {
+      value = value.substring(1);
+    }
+    return value.replaceAll(RegExp(r'[^a-z0-9]'), '');
+  }
+
+  Future<List<String>> addCustomExtensions(String rawInput) async {
+    final tokens = rawInput.split(RegExp(r'[,;\s]+'));
+    final added = <String>[];
+    for (final token in tokens) {
+      final normalized = normalizeExtension(token);
+      if (normalized.isEmpty) continue;
+      if (defaultExtensions.contains(normalized)) continue;
+      if (_customExtensions.contains(normalized)) continue;
+      _customExtensions.add(normalized);
+      added.add(normalized);
+    }
+    if (added.isNotEmpty) {
+      await _prefs.setStringList(_keyCustomExtensions, _customExtensions);
+      notifyListeners();
+    }
+    return added;
+  }
+
+  Future<bool> removeCustomExtension(String ext) async {
+    final normalized = normalizeExtension(ext);
+    final removed = _customExtensions.remove(normalized);
+    if (removed) {
+      await _prefs.setStringList(_keyCustomExtensions, _customExtensions);
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  Future<void> setHwdecMode(HwdecMode mode) async {
+    if (_hwdecMode == mode) return;
+    _hwdecMode = mode;
+    await _prefs.setString(_keyHwdecMode, mode.mpvValue);
+    notifyListeners();
+  }
+
+  Future<void> setJsOverlayEnabled(bool enabled) async {
+    if (_jsOverlayEnabled == enabled) return;
+    _jsOverlayEnabled = enabled;
+    await _prefs.setBool(_keyJsOverlayEnabled, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setGridView(bool grid) async {
+    if (_isGridView == grid) return;
+    _isGridView = grid;
+    await _prefs.setBool(_keyGridView, grid);
+    notifyListeners();
+  }
+
+  Future<void> setFolderView(bool folder) async {
+    if (_isFolderView == folder) return;
+    _isFolderView = folder;
+    await _prefs.setBool(_keyFolderView, folder);
+    notifyListeners();
+  }
+
+  Future<void> setSortMode(LibrarySortMode mode) async {
+    if (_sortMode == mode) return;
+    _sortMode = mode;
+    await _prefs.setString(_keySortMode, mode.storageKey);
+    notifyListeners();
+  }
+
+  Future<void> setScriptEnabled(String scriptId, bool enabled) async {
+    final changed = enabled
+        ? _disabledScriptIds.remove(scriptId)
+        : _disabledScriptIds.add(scriptId);
+    if (!changed) return;
+    await _prefs.setStringList(
+      _keyDisabledScriptIds,
+      _disabledScriptIds.toList(),
+    );
+    notifyListeners();
+  }
+}

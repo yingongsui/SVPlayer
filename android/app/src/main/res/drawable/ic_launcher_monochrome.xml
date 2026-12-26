@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1.1"
+        android:scaleY="1.1"
+        android:translateX="-2.2"
+        android:translateY="4.9">
+
+        <!-- Outer rounded play triangle outline -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M34.5,31.5 C34.5,24.8 41.8,20.6 47.6,23.9 L78.2,41.6 C84.0,44.9 84.0,53.3 78.2,56.6 L47.6,74.3 C41.8,77.6 34.5,73.4 34.5,66.7 Z"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="3.8" />
+
+        <!-- Inner puzzle piece outline matching svplayer_icon.svg -->
+        <group
+            android:pivotX="57.3"
+            android:pivotY="47.65"
+            android:scaleX="1.2"
+            android:scaleY="1.2"
+            android:translateX="-2.0">
+            <path
+                android:fillColor="#00000000"
+                android:pathData="M48.5,42.5 H51.8 C51.2,40.3 52.6,37.8 55.0,37.8 C57.4,37.8 58.8,40.3 58.2,42.5 H61.5 C62.3,42.5 63.0,43.2 63.0,44.0 V47.0 C65.2,46.4 67.6,47.8 67.6,50.0 C67.6,52.2 65.2,53.6 63.0,53.0 V56.0 C63.0,56.8 62.3,57.5 61.5,57.5 H48.5 C47.7,57.5 47.0,56.8 47.0,56.0 V53.0 C49.1,53.5 50.8,52.1 50.8,50.0 C50.8,47.9 49.1,46.5 47.0,47.0 V44.0 C47.0,43.2 47.7,42.5 48.5,42.5 Z"
+                android:strokeColor="#FFFFFF"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:strokeWidth="2.1" />
+        </group>
+    </group>
+</vector>

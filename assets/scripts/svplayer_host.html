@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent !important;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #sv-overlay-tap-catcher {
+      position: fixed;
+      inset: 0;
+      pointer-events: auto;
+      touch-action: none;
+      z-index: 1;
+    }
+    #sv-overlay-root {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div id="sv-overlay-tap-catcher"></div>
+  <div id="sv-overlay-root"></div>
+  <script>
+    (function () {
+      const listeners = {};
+      const store = {};
+      const pendingCalls = new Map();
+      const panelDismisserSet = new Set();
+      let nextCallId = 1;
+      const state = {
+        position: 0,
+        duration: 0,
+        rate: 1.0,
+        playing: false,
+        hwdecCurrent: '',
+        videoCodec: '',
+        audioCodec: '',
+        title: '',
+        volume: 0.5,
+        brightness: 0.5,
+        batteryLevel: -1,
+        batteryCharging: false,
+        controlsVisible: true,
+        isFullscreen: false,
+        isPortrait: true,
+        syncedAt: performance.now()
+      };
+
+      function post(action, payload) {
+        if (window.SVPlayerBridge && typeof window.SVPlayerBridge.postMessage === 'function') {
+          window.SVPlayerBridge.postMessage(JSON.stringify(Object.assign({ action }, payload || {})));
+        }
+      }
+
+      function invoke(action, payload, timeoutMs) {
+        return new Promise((resolve, reject) => {
+          if (!window.SVPlayerBridge || typeof window.SVPlayerBridge.postMessage !== 'function') {
+            reject(new Error('SVPlayerBridge unavailable'));
+            return;
+          }
+          const callId = String(nextCallId++);
+          const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000;
+          const timer = setTimeout(() => {
+            if (!pendingCalls.has(callId)) return;
+            pendingCalls.delete(callId);
+            reject(new Error('Native call timed out: ' + action));
+          }, ms);
+          pendingCalls.set(callId, { resolve, reject, timer });
+          window.SVPlayerBridge.postMessage(
+            JSON.stringify(Object.assign({ action, callId }, payload || {}))
+          );
+        });
+      }
+
+      window.__svplayerResolveCall = function (callId, ok, data) {
+        const key = String(callId);
+        const entry = pendingCalls.get(key);
+        if (!entry) return;
+        pendingCalls.delete(key);
+        if (entry.timer) clearTimeout(entry.timer);
+        if (ok) {
+          entry.resolve(data);
+        } else {
+          entry.reject(new Error(typeof data === 'string' ? data : 'Native call failed'));
+        }
+      };
+
+      function emit(event, data) {
+        const list = listeners[event];
+        if (!list || !list.length) return;
+        const snapshot = list.slice();
+        for (const cb of snapshot) {
+          try {
+            cb(data);
+          } catch (err) {
+            console.error('[SVPlayer] listener error:', event, err);
+          }
+        }
+      }
+
+      function clamp(val, min, max) {
+        return Math.max(min, Math.min(max, val));
+      }
+
+      function getEstimatedPosition() {
+        if (!state.playing) return state.position;
+        const elapsedSec = (performance.now() - state.syncedAt) / 1000;
+        const next = state.position + elapsedSec * state.rate;
+        return state.duration > 0 ? Math.min(next, state.duration) : next;
+      }
+
+      const tapCatcher = document.getElementById('sv-overlay-tap-catcher');
+      // Fallback single-tap handler when no gesture script has claimed tapCatcher.
+      tapCatcher.addEventListener('click', function () {
+        if (window.__svGesturesActive) return;
+        post('toggleControls');
+      });
+
+      window.SVPlayer = {
+        version: '0.5.0',
+        root: document.getElementById('sv-overlay-root'),
+        tapCatcher: tapCatcher,
+        player: {
+          play: () => post('play'),
+          pause: () => post('pause'),
+          togglePlay: () => post('togglePlay'),
+          seek: (seconds) => {
+            const raw = Number(seconds);
+            if (!Number.isFinite(raw)) return;
+            const target = Math.max(0, raw);
+            const clamped = state.duration > 0 ? Math.min(target, state.duration) : target;
+            state.position = clamped;
+            state.syncedAt = performance.now();
+            emit('statechange', window.SVPlayer.player.getState());
+            post('seek', { seconds: clamped });
+          },
+          setSpeed: (rate) => {
+            const num = Number(rate);
+            const safeRate = Number.isFinite(num) ? num : 1.0;
+            const nextRate = clamp(Math.round(safeRate * 100) / 100, 0.25, 8.0);
+            state.position = getEstimatedPosition();
+            state.syncedAt = performance.now();
+            state.rate = nextRate;
+            emit('ratechange', nextRate);
+            emit('statechange', window.SVPlayer.player.getState());
+            post('setSpeed', { rate: nextRate });
+          },
+          getState: () => Object.assign({}, state, { position: getEstimatedPosition() })
+        },
+        device: {
+          getVolume: () => state.volume,
+          setVolume: (value) => {
+            if (typeof value !== 'number' || !Number.isFinite(value)) return;
+            const clamped = clamp(value, 0, 1);
+            state.volume = clamped;
+            post('setVolume', { value: clamped });
+            emit('volumechange', clamped);
+          },
+          getBrightness: () => state.brightness,
+          setBrightness: (value) => {
+            if (typeof value !== 'number' || !Number.isFinite(value)) return;
+            const clamped = clamp(value, 0.01, 1);
+            state.brightness = clamped;
+            post('setBrightness', { value: clamped });
+            emit('brightnesschange', clamped);
+          },
+          getBattery: () => ({
+            level: state.batteryLevel,
+            isCharging: Boolean(state.batteryCharging)
+          }),
+          refresh: () => post('syncDevice')
+        },
+        storage: {
+          get(key, defaultValue) {
+            return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : defaultValue;
+          },
+          set(key, value) {
+            if (!key) return;
+            if (value === undefined || value === null) {
+              delete store[key];
+            } else {
+              store[key] = value;
+            }
+            post('storageSet', { key: String(key), value: value === undefined ? null : value });
+          }
+        },
+        ui: {
+          toggleControls: () => post('toggleControls'),
+          toggleFullscreen: () => post('toggleFullscreen'),
+          registerPanelDismiss: (fn) => {
+            if (typeof fn !== 'function') return () => {};
+            panelDismisserSet.add(fn);
+            return () => panelDismisserSet.delete(fn);
+          },
+          dismissPanels: (exceptFn) => {
+            let dismissed = false;
+            for (const fn of panelDismisserSet) {
+              if (fn === exceptFn) continue;
+              try {
+                if (fn()) dismissed = true;
+              } catch (_) {}
+            }
+            return dismissed;
+          }
+        },
+        files: {
+          pickTextFile: () => invoke('pickTextFile'),
+          readSibling: (extensions) => invoke('readSibling', {
+            extensions: Array.isArray(extensions) ? extensions : ['xml', 'json']
+          }),
+          saveSibling: (extension, content) => invoke('saveSibling', {
+            extension: String(extension || 'xml'),
+            content: String(content || '')
+          })
+        },
+        http: {
+          get: (url, headers) => invoke('httpGet', {
+            url: String(url || ''),
+            headers: headers && typeof headers === 'object' ? headers : {}
+          })
+        },
+        events: {
+          on(event, cb) {
+            if (!listeners[event]) listeners[event] = [];
+            listeners[event].push(cb);
+            return () => window.SVPlayer.events.off(event, cb);
+          },
+          off(event, cb) {
+            const list = listeners[event];
+            if (!list) return;
+            const idx = list.indexOf(cb);
+            if (idx >= 0) list.splice(idx, 1);
+          }
+        },
+        utils: {
+          formatTime(sec) {
+            const s = Math.max(0, Math.floor(sec || 0));
+            const h = Math.floor(s / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            const r = s % 60;
+            const pad = (n) => String(n).padStart(2, '0');
+            return h > 0 ? `${pad(h)}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+          }
+        }
+      };
+
+      window.__svplayerHydrateStorage = function (data) {
+        if (!data || typeof data !== 'object') return;
+        Object.keys(store).forEach((k) => delete store[k]);
+        Object.assign(store, data);
+      };
+
+      window.__svplayerReceiveState = function (next) {
+        if (!next || typeof next !== 'object') return;
+        const prevPlaying = state.playing;
+        const prevRate = state.rate;
+        const prevHwdec = state.hwdecCurrent;
+        const estimated = getEstimatedPosition();
+        const incomingPos =
+          typeof next.position === 'number' && Number.isFinite(next.position)
+            ? next.position
+            : state.position;
+        const playingUnchanged = prevPlaying === next.playing && prevRate === next.rate;
+        const smallBackwardDrift =
+          next.playing &&
+          playingUnchanged &&
+          incomingPos < estimated &&
+          (estimated - incomingPos) < 0.35;
+        Object.assign(state, next, {
+          position: smallBackwardDrift ? estimated : incomingPos,
+          syncedAt: performance.now()
+        });
+        emit('statechange', window.SVPlayer.player.getState());
+        if (prevPlaying !== state.playing) {
+          emit(state.playing ? 'play' : 'pause', window.SVPlayer.player.getState());
+        }
+        if (prevRate !== state.rate) {
+          emit('ratechange', state.rate);
+        }
+        if (prevHwdec !== state.hwdecCurrent) {
+          emit('hwdecchange', state.hwdecCurrent);
+        }
+      };
+
+      post('ready');
+    })();
+  </script>
+</body>
+</html>
