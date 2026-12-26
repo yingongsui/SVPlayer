@@ -6,119 +6,92 @@
 
 ## English
 
-**SVPlayer** (`com.yin.svplayer`, v1.0.0) is an extensible Android video player built with **Flutter**, **media_kit (`libmpv` + FFmpeg full codec build)**, and a **transparent Hybrid-Composition WebView JavaScript extension layer**. Native decoding handles format coverage, hardware/software switching, audio/subtitle tracks, and local file management, while standalone browser-side JS scripts add UI overlays and interactive features (speed ball, status bar, touch gestures, danmaku, etc.).
+**SVPlayer** is an extensible Android video player that pairs **native `libmpv` + FFmpeg decoding** with a **transparent WebView JavaScript extension layer**.
 
-### Features
+Native code handles multi-format playback, hardware/software decoding, audio/subtitle tracks, and local media management — while **browser-side JavaScript scripts** let you build new overlays, controls, and features (speed controls, status bars, touch gestures, danmaku, or your own ideas) without recompiling the app.
 
-- **Full-codec native playback (`libmpv` + FFmpeg)**: Uses a custom `media_kit_libs_android_video` override bundling `v1.1.11/full-arm64-v8a.jar` (supports `.rmvb`/`rv40`/`rv30`/`cook` and other legacy codecs). Displays live decoding status (`hwdec-current`) and switches decoding mode (`auto-safe`, `mediacodec`, `mediacodec-copy`, `no`) with persistence.
-- **Inline & Fullscreen Player**: Opens videos inline between the library AppBar and file list (aspect-ratio-fitted with safe height bounds across all screen sizes and split-screen modes), and transitions to immersive landscape fullscreen with back-button hierarchy (exit fullscreen → close player → close search → up folder → exit app).
-- **Audio & Subtitles**: Embedded audio track switcher, `sub-auto=fuzzy` same-folder subtitle auto-matching, subtitle track switcher, and external subtitle loading via Android SAF (`ASS`, `SSA`, `SRT`, `VTT`).
-- **Media Library**:
-  - Scans internal storage and removable SD cards (`StorageManager` + `getExternalFilesDirs` + `MediaStore` across external volumes, filtering out pending/trashed/zero-byte entries).
-  - Supports **All Files / Folders**, **List / Grid**, and **Sort** (date, name, size) inside a unified Dodger Blue menu sheet.
-  - Left-aligned clickable breadcrumb path bar, search, and long-press file menu (**Rename** including extension without interrupting active playback, **Details** via `MediaMetadataRetriever`, **Delete**).
-  - Android 14+ partial media access (`READ_MEDIA_VISUAL_USER_SELECTED`) and optional `MANAGE_EXTERNAL_STORAGE` (All Files Access) for custom extensions, SD card direct listing, and saving sibling danmaku files.
-- **Smart Thumbnails**: Disk cache (`cacheDir/sv_thumbnails/`, fingerprinted by path/size/mtime with atomic writes and `inSampleSize` downsampling) + bounded LRU memory cache (180 entries / 12 MB). Automatically falls back to a `libmpv` live-frame screenshot for formats unsupported by `MediaMetadataRetriever` (e.g. `.rmvb`).
-- **Custom Video Extensions**: Add/remove non-standard extensions (e.g. `dat`, `vdat`, `bin`) in Settings.
-- **Resume Playback**: Remembers per-video playback position (LRU 200) and shows a top floating pill with a `Restart` action.
-- **Settings** (Dodger Blue `#1E90FF` theme): Ordered into `Android Storage Access`, `Default Decoding Mode`, `JS Scripts`, `Custom Video Extensions`, and inline `About`.
-- **Decoupled, Editable JS Scripts** (`assets/scripts/`):
-  - Default scripts are copied once into user-managed storage on first launch and can be toggled individually (in Settings or the player top-bar `JS` sheet), edited in-app, exported (`.js` via SAF), deleted, or restored via **`+ Add` → `Restore Default Scripts`**.
-  - New scripts can be added by creating from template, importing a local `.js` file (SAF), or installing from an `http://`/`https://` URL.
+### Main Features
 
-### Included Standalone Scripts
+- **Multi-format playback** (`libmpv` + FFmpeg, Android `arm64-v8a`) with live hardware/software decoding status and mode switching (`auto-safe`, `mediacodec`, `mediacodec-copy`, `no`).
+- **Inline & fullscreen player** with automatic resume, audio track selection, same-folder subtitle auto-matching, and external subtitle loading (`ASS`, `SSA`, `SRT`, `VTT`).
+- **Local media library** scanning internal storage and SD cards, with **All Files / Folders**, **List / Grid**, **Sort**, search, breadcrumbs, custom video extensions, thumbnails, and rename/details/delete actions.
+- **Script-first extensibility**: Install, toggle, edit, export, delete, and restore standalone JS scripts directly inside the app (**Settings → JS Scripts** or the player top-bar **JS** button).
 
-| Script | Version | Description |
-| :--- | :---: | :--- |
-| `Speed Ball (0.25x-8x)` (`speed_ball.js`) | `1.0.0` | Edge-docked floating ball (70% hidden when idle) with `0.25x–8x` control, presets, and persistent speed/position memory. |
-| `Top Status Bar` (`top_status_bar.js`) | `1.1.0` | **Fullscreen-only** top-left progress/duration and top-right clock/battery pills; auto-shifts when native controls show/hide. |
-| `Touch Gestures` (`touch_gestures.js`) | `1.1.0` | Swipe to seek / adjust brightness (left) or volume (right), double-tap left/right `±10s`, center double-tap fullscreen (portrait) or play/pause, long-press fast-forward (`2x` or `2×` up to `8x`), single-tap toggle controls. |
-| `Danmaku Overlay` (`danmaku.js`) | `1.3.0` | On-demand Canvas renderer with monotonic clock (no backward jitter), configurable display area (`25%–100%`), font size, timeline offset (`±s`), local SAF picker, auto sibling load/save, Bilibili URL/ID (`BV`, `av`, `ep`, `ss`, `md`, `cid`, `b23.tv`) and direct XML/JSON URL download (supports both zlib and raw deflate), and draggable 70%-edge-hiding `DM` ball. |
+### Included Scripts
 
-### Build & Verify (Android `arm64-v8a` only)
+| Script | What it does |
+| :--- | :--- |
+| `Speed Ball (0.25x-8x)` | Edge-docked auto-hiding floating ball for playback speed with persistent memory. |
+| `Top Status Bar` | Shows progress/duration and clock/battery at the top in fullscreen. |
+| `Touch Gestures` | Swipe to seek / adjust brightness & volume, double-tap `±10s`, center double-tap fullscreen or play/pause, long-press fast-forward, single-tap controls. |
+| `Danmaku Overlay` | Canvas danmaku with local file picker, sibling auto-load/save, Bilibili/direct XML & JSON URL loading, display area, font size, and timeline offset. |
 
-This project targets **`arm64-v8a` only** (`compileSdk = 37`, Java 17). The local `third_party/media_kit_libs_android_video` Gradle module downloads only `v1.1.11/full-arm64-v8a.jar`.
+### Writing User Scripts
 
-```bash
-# Static analysis & unit/widget tests
-flutter analyze
-flutter test
+If you have written **Tampermonkey / browser userscripts**, the workflow will feel immediately familiar:
 
-# Recommended release APK (matches arm64-v8a-only libmpv build)
-flutter build apk --release --target-platform android-arm64 --split-per-abi
+- Write standard browser-side JavaScript (DOM, CSS, Canvas, `requestAnimationFrame`, `fetch`, WebSocket), wrapped in an IIFE `(function () { ... })()`.
+- Do **not** look for a `<video>` element — the video is rendered natively underneath the transparent WebView.
+- Talk to the native player through **`window.SVPlayer`**.
+- Mount your UI into `window.SVPlayer.root` (which has `pointer-events: none`), and set `pointer-events: auto` only on interactive buttons/panels so empty space still passes through to video gestures.
+
+#### Optional Metadata Header
+
+When creating, importing, editing, or installing a script from a URL, SVPlayer reads optional Tampermonkey-style comments at the top of the file:
+
+```javascript
+// @name My Script
+// @version 1.0.0
+// @description Short description shown in Settings.
 ```
 
-Output: `build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`
+#### Adding a Script to the App
 
-> **Updating default scripts on an existing install:** Default scripts are seeded once into `SharedPreferences`. After updating the app, delete any old default script in **Settings → JS Scripts** and tap **`+ Add` → `Restore Default Scripts`** to load the latest asset version.
+Open **Settings → JS Scripts → `+ Add`**:
+1. **New Script** — start from a blank template and edit in-app.
+2. **Import Local `.js` File** — pick a `.js` file from device storage.
+3. **Install from URL** — fetch directly from an `http://` or `https://` URL.
 
-### Project Structure
-
-```text
-lib/
-  main.dart                   # App entry, Dodger Blue theme, MediaKit init
-  models/                     # hwdec_mode, js_script, media_item
-  pages/                      # media_library_page, settings_page, script_editor_page
-  scripts/demo_overlay_script.dart  # Standalone script asset registry & loaders
-  services/                   # app_settings, media_scanner, media_file_service,
-                              # thumbnail_service, device_control_service, script_io_service
-  widgets/                    # sv_player_view, sv_menu_sheet, floating_pill, video_thumbnail_view
-assets/
-  icon/                       # SVG source & PNG launcher icon
-  scripts/                    # svplayer_host.html + standalone JS scripts
-android/
-  app/src/main/kotlin/com/yin/svplayer/MainActivity.kt  # Thumbnails, storage, device, SAF, HTTP bridge
-third_party/
-  media_kit_libs_android_video/  # Local arm64-v8a full-codec libmpv override (v1.1.11)
-```
-
-### How SVPlayer JS Scripts Compare to Tampermonkey
-
-- **Similar**: Standard browser-side JavaScript (DOM, CSS, Canvas, `requestAnimationFrame`, `fetch`, WebSocket), typically wrapped in an IIFE `(function () { ... })()`. Optional metadata headers (`// @name`, `// @version`, `// @description`) are parsed on create, import, URL install, and save.
-- **Different**:
-  - You do **not** manipulate a `<video>` element; native `libmpv` renders underneath the transparent WebView.
-  - Scripts communicate with the native player via **`window.SVPlayer`** (v0.5.0) instead of `GM_*` APIs.
-  - Mount UI inside `window.SVPlayer.root` (`pointer-events: none`) and set `pointer-events: auto` only on interactive elements.
-
-### `window.SVPlayer` API Reference (v0.5.0)
+#### `window.SVPlayer` API Reference
 
 | Namespace | Members |
 | :--- | :--- |
-| `SVPlayer.root` | Overlay container (`pointer-events: none`) |
-| `SVPlayer.tapCatcher` | Background touch layer for gestures / panel dismissal |
-| `SVPlayer.player` | `play()`, `pause()`, `togglePlay()`, `seek(sec)`, `setSpeed(0.25..8.0)`, `getState()` |
+| `SVPlayer.root` | Overlay root container (`pointer-events: none`) |
+| `SVPlayer.tapCatcher` | Background touch layer |
+| `SVPlayer.player` | `play()`, `pause()`, `togglePlay()`, `seek(seconds)`, `setSpeed(0.25..8.0)`, `getState()` |
 | `SVPlayer.device` | `getVolume()`, `setVolume(0..1)`, `getBrightness()`, `setBrightness(0.01..1)`, `getBattery()`, `refresh()` |
-| `SVPlayer.storage` | `get(key, defaultValue)`, `set(key, value)` (debounced persistent KV storage) |
+| `SVPlayer.storage` | `get(key, defaultValue)`, `set(key, value)` (persistent key-value storage) |
 | `SVPlayer.ui` | `toggleControls()`, `toggleFullscreen()`, `registerPanelDismiss(fn)`, `dismissPanels(exceptFn)` |
-| `SVPlayer.files` | `pickTextFile()`, `readSibling(extensions)`, `saveSibling(extension, content)` (allowlist: `xml`, `json`, `ass`, `ssa`, `srt`, `vtt`, `lrc`, max 8 MB, never overwrites active video) |
-| `SVPlayer.http` | `get(url, headers)` (native CORS-free `http`/`https` GET, supports gzip + zlib/raw deflate, max 5 MB) |
-| `SVPlayer.events` | `on(event, cb)` (returns unsubscribe fn), `off(event, cb)` — events: `statechange`, `play`, `pause`, `ratechange`, `hwdecchange`, `volumechange`, `brightnesschange` |
+| `SVPlayer.files` | `pickTextFile()`, `readSibling(extensions)`, `saveSibling(extension, content)` (text/subtitle/danmaku extensions: `xml`, `json`, `ass`, `ssa`, `srt`, `vtt`, `lrc`) |
+| `SVPlayer.http` | `get(url, headers)` (CORS-free native GET returning `{ status, finalUrl, body, error }`) |
+| `SVPlayer.events` | `on(event, cb)` (returns unsubscribe fn), `off(event, cb)` |
 | `SVPlayer.utils` | `formatTime(seconds)` |
 
-State fields returned by `SVPlayer.player.getState()`:
+**Events**: `statechange`, `play`, `pause`, `ratechange`, `hwdecchange`, `volumechange`, `brightnesschange`.
+
+**State fields** (`SVPlayer.player.getState()`):
 `position`, `duration`, `rate`, `playing`, `hwdecCurrent`, `videoCodec`, `audioCodec`, `title`, `volume`, `brightness`, `batteryLevel`, `batteryCharging`, `controlsVisible`, `isFullscreen`, `isPortrait`.
 
-### Minimal Example Script
+#### Example 1: Minimal Floating Toggle Button
 
 ```javascript
 // @name Quick Speed Toggle
 // @version 1.0.0
-// @description Adds a compact 1.5x toggle button.
+// @description Toggle between 1.0x and 1.5x with a floating button.
 (function () {
-  if (window.__myOverlayMounted) return;
-  window.__myOverlayMounted = true;
+  if (window.__quickSpeedMounted) return;
+  window.__quickSpeedMounted = true;
 
   const sv = window.SVPlayer;
   if (!sv || !sv.root) return;
 
-  const badge = document.createElement('button');
-  badge.type = 'button';
-  badge.textContent = '1.5x';
-  badge.style.cssText = [
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.style.cssText = [
     'position: fixed',
     'bottom: 84px',
     'right: 16px',
-    'padding: 8px 12px',
+    'padding: 8px 14px',
     'border: none',
     'border-radius: 999px',
     'background: #1E90FF',
@@ -127,193 +100,368 @@ State fields returned by `SVPlayer.player.getState()`:
     'pointer-events: auto'
   ].join(';');
 
-  badge.addEventListener('click', function (ev) {
+  let fast = Boolean(sv.storage.get('quickSpeed.fast', false));
+  const render = () => { btn.textContent = fast ? '1.5x' : '1.0x'; };
+  render();
+
+  btn.addEventListener('click', (ev) => {
     ev.stopPropagation();
-    const next = sv.player.getState().rate === 1.5 ? 1.0 : 1.5;
-    sv.player.setSpeed(next);
-    sv.storage.set('myScript.rate', next);
+    fast = !fast;
+    sv.player.setSpeed(fast ? 1.5 : 1.0);
+    sv.storage.set('quickSpeed.fast', fast);
+    render();
   });
 
+  sv.root.appendChild(btn);
+})();
+```
+
+#### Example 2: Fullscreen-Only Info Pill Reacting to Events
+
+```javascript
+// @name Codec Badge
+// @version 1.0.0
+// @description Show active decoder and codec in fullscreen only.
+(function () {
+  if (window.__codecBadgeMounted) return;
+  window.__codecBadgeMounted = true;
+
+  const sv = window.SVPlayer;
+  if (!sv || !sv.root) return;
+
+  const badge = document.createElement('div');
+  badge.style.cssText = [
+    'position: fixed',
+    'bottom: 16px',
+    'left: calc(env(safe-area-inset-left, 0px) + 16px)',
+    'padding: 4px 10px',
+    'border-radius: 999px',
+    'background: rgba(15, 23, 42, 0.72)',
+    'color: #f8fafc',
+    'font-size: 11px',
+    'pointer-events: none',
+    'display: none'
+  ].join(';');
+
+  function update(s) {
+    if (!s.isFullscreen) {
+      badge.style.display = 'none';
+      return;
+    }
+    badge.style.display = 'block';
+    const mode = s.hwdecCurrent && s.hwdecCurrent !== 'no' ? 'HW' : 'SW';
+    badge.textContent = `${mode} · ${s.videoCodec || 'video'}`;
+  }
+
+  sv.events.on('statechange', update);
+  update(sv.player.getState());
   sv.root.appendChild(badge);
 })();
 ```
 
-> **Security & limits**: Sibling file access is restricted to text/subtitle/danmaku extensions (max 8 MB) and cannot overwrite the active video. Script imports are capped at 2 MB and HTTP responses at 5 MB, with `Authorization`/`Cookie` stripped on cross-origin redirects. Android backup is disabled (`allowBackup="false"`).
+#### Best Practices for Scripts
+
+- Always add a mount guard (e.g. `if (window.__myScriptMounted) return;`).
+- Call `ev.stopPropagation()` on interactive controls so taps don't trigger background gestures.
+- If your script opens a floating panel, register it via `sv.ui.registerPanelDismiss(() => { ... })` so tapping the video closes the panel cleanly instead of toggling controls.
+- Use `sv.http.get()` instead of `fetch()` when you need to bypass browser CORS restrictions.
+- Use `sv.files.pickTextFile()` instead of `<input type="file">`, and `sv.files.readSibling()` / `saveSibling()` for sidecar files next to the video.
+- Use `s.isFullscreen` / `s.isPortrait` and `env(safe-area-inset-*)` to adapt cleanly to inline vs. landscape fullscreen layouts.
+
+### Build (Android `arm64-v8a`)
+
+```bash
+flutter build apk --release --target-platform android-arm64 --split-per-abi
+```
+
+Output: `build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`
+
+*(If you provide your own `android/key.properties`, release builds sign with it automatically; otherwise they fall back to the debug key.)*
 
 ---
 
 ## 日本語
 
-**SVPlayer**（`com.yin.svplayer`、v1.0.0）は、**Flutter**、**media_kit（`libmpv` + FFmpeg フルコーデック版）**、そして **透過 Hybrid Composition WebView の JavaScript 拡張レイヤー** を組み合わせた拡張可能な Android 動画プレイヤーです。再生・デコード・音声/字幕トラック・ファイル管理はネイティブ側で処理し、UI オーバーレイや拡張機能（速度球・ステータスバー・ジェスチャー・弾幕など）は独立したブラウザ向け JS スクリプトで提供します。
+**SVPlayer** は、**ネイティブ `libmpv` + FFmpeg デコード** と **透過 WebView の JavaScript 拡張レイヤー** を組み合わせた、拡張性重視の Android 動画プレイヤーです。
+
+多形式再生・ハードウェア/ソフトウェアデコード・音声/字幕トラック・ローカル管理はネイティブ側で行い、UI や操作機能（速度コントロール・ステータスバー・ジェスチャー・弾幕など）は **ブラウザ側 JS スクリプト** で自由に拡張できます。
 
 ### 主な機能
 
-- **フルコーデック再生（`libmpv` + FFmpeg）**：ローカル上書きの `media_kit_libs_android_video` で `v1.1.11/full-arm64-v8a.jar` のみを取得（`.rmvb`/`rv40`/`rv30`/`cook` などに対応）。`hwdec-current` をリアルタイム表示し、デコード方式（`auto-safe` / `mediacodec` / `mediacodec-copy` / `no`）の切替と設定保存が可能。
-- **インライン & フルスクリーン再生**：ライブラリ画面上部にアスペクト比を維持したインラインプレイヤーを表示（画面サイズ・分割画面に安全な高さ制限付き）。横画面イマーシブ全画面に対応し、戻る操作も階層制御（全画面解除 → プレイヤー終了 → 検索終了 → 親フォルダへ戻る → アプリ終了）。
-- **音声 & 字幕トラック**：内蔵音声トラック切替、`sub-auto=fuzzy` による同フォルダ字幕の自動関連付け、字幕トラック切替、Android SAF 経由の外部字幕読込（`ASS` / `SSA` / `SRT` / `VTT`）。
-- **メディアライブラリ**：
-  - 内蔵ストレージおよび SD カードをスキャン（`StorageManager` + `getExternalFilesDirs` + `MediaStore`、`IS_PENDING=0` / `IS_TRASHED=0` / サイズ 0 除外）。
-  - 統一されたドジャーブルー半透明メニューで **All Files / Folders**、**List / Grid**、**Sort**（日時・名前・サイズ）を切替可能。
-  - 左固定のクリック可能なパンくずバー、検索、長押しメニュー（再生を止めずに拡張子込みで **Rename**、`MediaMetadataRetriever` による **Details**、**Delete**）。
-  - Android 14+ の部分アクセス（`READ_MEDIA_VISUAL_USER_SELECTED`）と、カスタム拡張子・SD カード直接走査・同名弾幕保存のための `MANAGE_EXTERNAL_STORAGE` に対応。
-- **サムネイルキャッシュ**：ディスクキャッシュ（`cacheDir/sv_thumbnails/`、パス・サイズ・更新日時ベース、アトミック書込、`inSampleSize` 縮小）＋ LRU メモリキャッシュ（上限 180 件 / 12 MB）。`MediaMetadataRetriever` 非対応形式（`.rmvb` 等）は `libmpv` のフレームキャプチャに自動フォールバック。
-- **カスタム拡張子 / 再生位置メモリー**：任意の動画拡張子の追加・削除、動画ごとの再生位置保存（LRU 200 件）と上部フローティングピルの `Restart` 通知。
-- **設定画面（ドジャーブルー `#1E90FF`）**：`Android Storage Access` → `Default Decoding Mode` → `JS Scripts` → `Custom Video Extensions` → `About` の順で構成。
-- **独立した編集可能 JS スクリプト**（`assets/scripts/`）：初回起動時にユーザー領域へコピーされ、個別 ON/OFF（設定画面および再生画面上部の `JS` シート）、アプリ内編集、SAF エクスポート、削除、デフォルト復元、新規作成、ローカル `.js` 読込、URL インストールに対応。
+- **多形式再生**（`libmpv` + FFmpeg、Android `arm64-v8a`）：HW/SW デコード状態表示と方式切替（`auto-safe` / `mediacodec` / `mediacodec-copy` / `no`）。
+- **インライン & フルスクリーン再生**：自動レジューム、音声トラック切替、同フォルダ字幕の自動関連付け、外部字幕読込（`ASS` / `SSA` / `SRT` / `VTT`）。
+- **ローカルライブラリ**：内蔵ストレージ・SD カード対応、**All Files / Folders**、**List / Grid**、ソート、検索、パンくずバー、カスタム拡張子、サムネイル表示、リネーム/詳細/削除。
+- **高い拡張性**：**Settings → JS Scripts** または再生画面の **JS** ボタンから、独立スクリプトの ON/OFF・編集・インポート/エクスポート・削除・復元が可能。
 
 ### 同梱スクリプト
 
-| スクリプト | バージョン | 概要 |
-| :--- | :---: | :--- |
-| `Speed Ball (0.25x-8x)` | `1.0.0` | 画面端に 70% 自動収納されるフローティング速度球（`0.25x–8x`、位置・速度を記憶）。 |
-| `Top Status Bar` | `1.1.0` | **全画面時のみ表示**。左上に再生時間/総時間、右上に現在時刻/バッテリー残量を表示（操作バー表示時は自動シフト）。 |
-| `Touch Gestures` | `1.1.0` | スワイプでシーク/明るさ（左）/音量（右）、左右ダブルタップ `±10s`、中央ダブルタップで全画面（縦画面時）または再生/一時停止、長押し倍速（`2x` または `2×`、最大 `8x`）、シングルタップで操作バー切替。 |
-| `Danmaku Overlay` | `1.3.0` | オンデマンド Canvas 描画（単調クロックでカクつき防止）、表示領域（`25%–100%`）・文字サイズ・時間軸オフセット（`±s`）・SAF ローカル読込・同名ファイル自動読込/保存・Bilibili URL/ID（`BV`/`av`/`ep`/`ss`/`md`/`cid`/`b23.tv`）および直接 XML/JSON 取得（zlib / raw deflate 両対応）・70% 端収納 `DM` 球。 |
+| スクリプト | 内容 |
+| :--- | :--- |
+| `Speed Ball (0.25x-8x)` | 画面端に自動収納される速度調整ボール（速度・位置を記憶）。 |
+| `Top Status Bar` | フルスクリーン時に時間/総時間と時刻/バッテリーを表示。 |
+| `Touch Gestures` | シーク/明るさ/音量スワイプ、ダブルタップ `±10s`、中央ダブルタップで全画面または再生切替、長押し倍速。 |
+| `Danmaku Overlay` | ローカル/同名ファイル自動読込保存、Bilibili/XML/JSON URL 取得、表示領域・文字サイズ・時間オフセット調整付き弾幕。 |
 
-### ビルド・検証（Android `arm64-v8a` 専用）
+### ユーザースクリプトの書き方
+
+**Tampermonkey のユーザースクリプトと同じ感覚** で書けます：
+
+- 通常のブラウザ JS（DOM / CSS / Canvas / `requestAnimationFrame` / `fetch` / WebSocket）を IIFE `(function () { ... })()` で包んで記述します。
+- `<video>` 要素は操作しません（動画本体は背後のネイティブ `libmpv` が描画します）。
+- プレイヤーとの連携は **`window.SVPlayer`** 経由で行います。
+- UI は `window.SVPlayer.root` に配置し、ボタン等の操作要素のみ `pointer-events: auto` を指定します。
+
+#### メタデータヘッダー（任意）
+
+```javascript
+// @name My Script
+// @version 1.0.0
+// @description Settings に表示される説明文。
+```
+
+#### 追加方法
+
+**Settings → JS Scripts → `+ Add`** から、**新規作成 / ローカル `.js` インポート / URL インストール** の 3 通りに対応しています。
+
+#### `window.SVPlayer` API 一覧
+
+| 名前空間 | 主なメンバー |
+| :--- | :--- |
+| `SVPlayer.root` | UI 追加用ルート要素（`pointer-events: none`） |
+| `SVPlayer.tapCatcher` | 背景タッチ層 |
+| `SVPlayer.player` | `play()`, `pause()`, `togglePlay()`, `seek(sec)`, `setSpeed(0.25..8.0)`, `getState()` |
+| `SVPlayer.device` | `getVolume()`, `setVolume(0..1)`, `getBrightness()`, `setBrightness(0.01..1)`, `getBattery()`, `refresh()` |
+| `SVPlayer.storage` | `get(key, defaultValue)`, `set(key, value)`（永続 KV） |
+| `SVPlayer.ui` | `toggleControls()`, `toggleFullscreen()`, `registerPanelDismiss(fn)`, `dismissPanels(exceptFn)` |
+| `SVPlayer.files` | `pickTextFile()`, `readSibling(extensions)`, `saveSibling(extension, content)`（対応拡張子：`xml`, `json`, `ass`, `ssa`, `srt`, `vtt`, `lrc`） |
+| `SVPlayer.http` | `get(url, headers)`（CORS 回避のネイティブ GET） |
+| `SVPlayer.events` | `on(event, cb)`, `off(event, cb)`（`statechange`, `play`, `pause`, `ratechange`, `hwdecchange`, `volumechange`, `brightnesschange`） |
+| `SVPlayer.utils` | `formatTime(seconds)` |
+
+`getState()` で取得できる主な値：
+`position`, `duration`, `rate`, `playing`, `hwdecCurrent`, `videoCodec`, `audioCodec`, `title`, `volume`, `brightness`, `batteryLevel`, `batteryCharging`, `controlsVisible`, `isFullscreen`, `isPortrait`。
+
+#### サンプルスクリプト
+
+```javascript
+// @name Quick Speed Toggle
+// @version 1.0.0
+// @description 1.0x と 1.5x を切り替えるボタンを追加。
+(function () {
+  if (window.__quickSpeedMounted) return;
+  window.__quickSpeedMounted = true;
+
+  const sv = window.SVPlayer;
+  if (!sv || !sv.root) return;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.style.cssText = 'position:fixed;bottom:84px;right:16px;padding:8px 14px;border:none;border-radius:999px;background:#1E90FF;color:#fff;font-weight:700;pointer-events:auto;';
+
+  let fast = Boolean(sv.storage.get('quickSpeed.fast', false));
+  const render = () => { btn.textContent = fast ? '1.5x' : '1.0x'; };
+  render();
+
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    fast = !fast;
+    sv.player.setSpeed(fast ? 1.5 : 1.0);
+    sv.storage.set('quickSpeed.fast', fast);
+    render();
+  });
+
+  sv.root.appendChild(btn);
+})();
+```
+
+#### 実装のコツ
+
+- 二重マウント防止フラグ（`window.__xxxMounted`）を入れる。
+- 操作要素のクリックで `ev.stopPropagation()` を呼び、背景ジェスチャーの誤発火を防ぐ。
+- パネルを開くスクリプトは `sv.ui.registerPanelDismiss(fn)` に登録しておくと、動画タップで自然に閉じられる。
+- CORS 制限がある URL は `fetch()` の代わりに `sv.http.get()` を使う。
+- ファイル選択は `<input type="file">` の代わりに `sv.files.pickTextFile()` を使う。
+
+### ビルド（Android `arm64-v8a`）
 
 ```bash
-flutter analyze
-flutter test
-
 flutter build apk --release --target-platform android-arm64 --split-per-abi
 ```
 
-生成物：`build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`
-
-> **既存端末でデフォルトスクリプトを更新するには**：**Settings → JS Scripts** で古いデフォルトスクリプトを削除してから **`+ Add` → `Restore Default Scripts`** を実行してください。
-
-### `window.SVPlayer` API 概要（v0.5.0）
-
-Tampermonkey と同様に通常のブラウザ JS（DOM / CSS / Canvas / `fetch` / WebSocket）を IIFE で記述します（`// @name` / `// @version` / `// @description` メタデータ対応）。動画本体は背後の `libmpv` が描画するため、`window.SVPlayer` 経由で連携します。
-
-- `SVPlayer.root` / `SVPlayer.tapCatcher`
-- `SVPlayer.player`：`play()` / `pause()` / `togglePlay()` / `seek(sec)` / `setSpeed(0.25..8.0)` / `getState()`
-- `SVPlayer.device`：`getVolume()` / `setVolume(0..1)` / `getBrightness()` / `setBrightness(0.01..1)` / `getBattery()` / `refresh()`
-- `SVPlayer.storage`：`get(key, defaultValue)` / `set(key, value)`（デバウンス永続 KV）
-- `SVPlayer.ui`：`toggleControls()` / `toggleFullscreen()` / `registerPanelDismiss(fn)` / `dismissPanels(exceptFn)`
-- `SVPlayer.files`：`pickTextFile()` / `readSibling(extensions)` / `saveSibling(extension, content)`（ホワイトリスト：`xml`/`json`/`ass`/`ssa`/`srt`/`vtt`/`lrc`、最大 8 MB、再生中動画の上書き不可）
-- `SVPlayer.http`：`get(url, headers)`（ネイティブ `http`/`https` GET、gzip / zlib・raw deflate 対応、最大 5 MB）
-- `SVPlayer.events`：`on(event, cb)` / `off(event, cb)`（`statechange`, `play`, `pause`, `ratechange`, `hwdecchange`, `volumechange`, `brightnesschange`）
-- `SVPlayer.utils`：`formatTime(seconds)`
-
-`getState()` の主なフィールド：`position`, `duration`, `rate`, `playing`, `hwdecCurrent`, `videoCodec`, `audioCodec`, `title`, `volume`, `brightness`, `batteryLevel`, `batteryCharging`, `controlsVisible`, `isFullscreen`, `isPortrait`。
+生成物：`build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`（`android/key.properties` があれば自動署名）
 
 ---
 
 ## 中文
 
-**SVPlayer**（`com.yin.svplayer`，v1.0.0）是一款基于 **Flutter**、**media_kit（`libmpv` + FFmpeg 完整解码版）** 与 **透明 Hybrid Composition WebView JS 扩展层** 构建的可扩展安卓视频播放器。底层原生负责全格式解码、硬/软解切换、音轨/字幕与本地文件管理；顶层透明 WebView 通过独立 JS 脚本实现倍速悬浮球、状态栏、手势、弹幕等扩展功能。
+**SVPlayer** 是一款主打**可扩展性**的安卓视频播放器：底层使用原生 **`libmpv` + FFmpeg** 负责解码，顶层叠加**透明 WebView JavaScript 扩展层**。
+
+格式兼容性、硬/软解切换、音轨字幕和本地文件管理由原生层保障；而倍速控件、状态栏、手势、弹幕等界面与交互功能，全部可以通过**浏览器端 JS 脚本**自由扩展，无需重新编译 APK。
 
 ### 主要功能
 
-- **完整解码器播放（`libmpv` + FFmpeg）**：通过本地覆盖的 `media_kit_libs_android_video` 仅拉取 `v1.1.11/full-arm64-v8a.jar`（支持 `.rmvb`/`rv40`/`rv30`/`cook` 等格式）。实时显示 `hwdec-current`，支持切换并记住解码模式（`auto-safe` / `mediacodec` / `mediacodec-copy` / `no`）。
-- **内联 & 全屏播放**：点击视频后在顶部栏与文件列表之间内联播放（按视频比例自适应并做安全高度限制，兼容小屏横屏与分屏）；切换全屏进入横屏沉浸模式；返回键按层级响应（退出全屏 → 关闭播放器 → 关闭搜索 → 返回上级目录 → 退出应用）。
-- **音轨与字幕**：支持音轨选择、`sub-auto=fuzzy` 同目录模糊匹配同名外挂字幕、字幕轨切换，以及通过 Android SAF 手动加载外挂字幕（`ASS`、`SSA`、`SRT`、`VTT`）。
-- **本地媒体库**：
-  - 扫描内置存储与外置 SD 卡（`StorageManager` + `getExternalFilesDirs` + `MediaStore` 全卷查询，自动过滤 `IS_PENDING`/`IS_TRASHED`/空文件）。
-  - 统一圆角半透明道奇蓝菜单支持 **All Files / Folders**、**List / Grid** 与 **Sort**（日期/名称/大小）。
-  - 固定左对齐可点击路径栏、搜索、长按菜单（**Rename** 支持改扩展名且重命名当前播放文件不会打断播放、**Details** 视频详细信息、**Delete** 删除）。
-  - 支持 Android 14+ 部分媒体授权（`READ_MEDIA_VISUAL_USER_SELECTED`），以及用于自定义后缀扫描、SD 卡目录访问和同名弹幕保存的 `MANAGE_EXTERNAL_STORAGE`。
-- **缩略图缓存**：磁盘缓存（`cacheDir/sv_thumbnails/`，按路径/大小/修改时间生成指纹，原子写入并 `inSampleSize` 下采样）+ 有上限的 LRU 内存缓存（180 张 / 12 MB）。`MediaMetadataRetriever` 不支持的格式（如 `.rmvb`）自动通过 `libmpv` 截帧补全。
-- **自定义视频扩展名 & 进度记忆**：可在设置中增删非标准扩展名（如 `dat`、`vdat`、`bin`）；自动记忆视频播放进度（LRU 200），续播时顶部悬浮胶囊提供 `Restart`。
-- **设置页（道奇蓝 `#1E90FF` 主题）**：依次为 `Android Storage Access`、`Default Decoding Mode`、`JS Scripts`、`Custom Video Extensions` 和底部内联 `About`。
-- **解耦可编辑 JS 脚本**（`assets/scripts/`）：首次启动复制到用户存储中管理，支持在设置页或播放页顶栏 `JS` 菜单实时独立开关、内置编辑器修改、SAF 导出 `.js`、删除（含默认脚本）、恢复默认，以及新建 / 本地导入 / URL 下载安装。
+- **多格式原生播放**（`libmpv` + FFmpeg，Android `arm64-v8a`）：实时显示硬/软解状态，支持切换解码模式（`auto-safe` / `mediacodec` / `mediacodec-copy` / `no`）。
+- **内联与全屏播放**：自动记忆并续播进度、音轨选择、同目录字幕自动匹配及外部字幕加载（`ASS`、`SSA`、`SRT`、`VTT`）。
+- **本地媒体库**：扫描内置存储和 SD 卡，支持 **All Files / Folders**、**List / Grid**、排序、搜索、路径栏跳转、自定义视频扩展名、缩略图预览，以及长按重命名/查看详情/删除。
+- **脚本优先的可扩展架构**：在 **Settings → JS Scripts** 或播放页顶栏 **JS** 按钮中即可随时开关、编辑、导入、导出、删除和恢复独立脚本。
 
 ### 内置独立脚本
 
-| 脚本 | 版本 | 说明 |
-| :--- | :---: | :--- |
-| `Speed Ball (0.25x-8x)`（`speed_ball.js`） | `1.0.0` | 可拖动、空闲贴边隐藏 70% 的悬浮球，支持 `0.25x–8x` 倍速与位置/倍速记忆。 |
-| `Top Status Bar`（`top_status_bar.js`） | `1.1.0` | **仅全屏时显示**：左上角进度/总时长，右上角当前时刻/电量，自动避让原生控制栏。 |
-| `Touch Gestures`（`touch_gestures.js`） | `1.1.0` | 左右滑动 Seek、左半屏上下调亮度、右半屏上下调音量、左右双击 `±10s`、中间双击全屏（竖屏）或暂停/播放、长按快进（`2x` 或当前倍速翻倍，最高 `8x`）、单击显隐控制栏。 |
-| `Danmaku Overlay`（`danmaku.js`） | `1.3.0` | 按需调度 Canvas 渲染（独立单调时钟防抖动/闪烁），支持显示区域（`25%–100%`）、字号、时间轴偏移（`±s`）、本地 SAF 选择、同名文件自动加载与保存、B 站 URL/ID（`BV`/`av`/`ep`/`ss`/`md`/`cid`/`b23.tv`）及直链 XML/JSON 下载（同时兼容 zlib 与 raw deflate）、贴边隐藏 70% 的 `DM` 悬浮球。 |
+| 脚本 | 功能 |
+| :--- | :--- |
+| `Speed Ball (0.25x-8x)` | 可拖动、空闲贴边隐藏的倍速悬浮球，记忆倍速与位置。 |
+| `Top Status Bar` | 仅在全屏时显示顶部进度/总时长与当前时刻/电量。 |
+| `Touch Gestures` | 滑动 Seek / 调亮度与音量、双击 `±10s`、中间双击全屏或暂停播放、长按快进、单击显隐控制栏。 |
+| `Danmaku Overlay` | Canvas 弹幕，支持本地选择、同名文件自动加载/保存、B 站与直链 XML/JSON 下载、显示区域、字号与时间轴偏移。 |
 
-### 构建与验证（仅 Android `arm64-v8a`）
+### 用户脚本编写指南
 
-本项目仅目标 **`arm64-v8a`**（`compileSdk = 37`，Java 17），`third_party/media_kit_libs_android_video` 仅下载 `v1.1.11/full-arm64-v8a.jar`。
+如果你写过 **Tampermonkey（油猴）脚本**，可以直接上手：
+
+- 使用标准浏览器端 JavaScript（DOM、CSS、Canvas、`requestAnimationFrame`、`fetch`、WebSocket），一般包在 IIFE `(function () { ... })()` 里。
+- **不需要**查找或操作 `<video>` 标签——视频画面由透明 WebView 下方的原生 `libmpv` 渲染。
+- 通过全局对象 **`window.SVPlayer`** 与原生播放器通信。
+- 将 UI 挂载到 `window.SVPlayer.root`（默认 `pointer-events: none`），只给按钮/面板等可交互元素设置 `pointer-events: auto`，空白区域继续穿透给视频手势。
+
+#### 可选元数据头
+
+新建、导入、URL 安装或编辑保存脚本时，SVPlayer 会自动解析顶部的油猴风格注释：
+
+```javascript
+// @name My Script
+// @version 1.0.0
+// @description 显示在设置列表里的简介。
+```
+
+#### 添加脚本的方式
+
+打开 **Settings → JS Scripts → `+ Add`**：
+1. **New Script**：从空白模板创建并直接在 App 内编辑。
+2. **Import Local `.js` File**：从手机存储选择 `.js` 文件导入。
+3. **Install from URL**：输入 `http://` 或 `https://` 链接直接下载安装。
+
+#### `window.SVPlayer` API 速查
+
+| 命名空间 | 方法 / 属性 |
+| :--- | :--- |
+| `SVPlayer.root` | 界面挂载容器（`pointer-events: none`） |
+| `SVPlayer.tapCatcher` | 空白背景触摸层 |
+| `SVPlayer.player` | `play()`、`pause()`、`togglePlay()`、`seek(秒)`、`setSpeed(0.25..8.0)`、`getState()` |
+| `SVPlayer.device` | `getVolume()`、`setVolume(0..1)`、`getBrightness()`、`setBrightness(0.01..1)`、`getBattery()`、`refresh()` |
+| `SVPlayer.storage` | `get(key, defaultValue)`、`set(key, value)`（持久化键值存储） |
+| `SVPlayer.ui` | `toggleControls()`、`toggleFullscreen()`、`registerPanelDismiss(fn)`、`dismissPanels(exceptFn)` |
+| `SVPlayer.files` | `pickTextFile()`、`readSibling(extensions)`、`saveSibling(extension, content)`（支持 `xml`、`json`、`ass`、`ssa`、`srt`、`vtt`、`lrc`） |
+| `SVPlayer.http` | `get(url, headers)`（原生免 CORS GET 请求，返回 `{ status, finalUrl, body, error }`） |
+| `SVPlayer.events` | `on(event, cb)`（返回取消订阅函数）、`off(event, cb)` |
+| `SVPlayer.utils` | `formatTime(秒)` |
+
+**事件**：`statechange`、`play`、`pause`、`ratechange`、`hwdecchange`、`volumechange`、`brightnesschange`。
+
+**状态字段**（`SVPlayer.player.getState()`）：
+`position`、`duration`、`rate`、`playing`、`hwdecCurrent`、`videoCodec`、`audioCodec`、`title`、`volume`、`brightness`、`batteryLevel`、`batteryCharging`、`controlsVisible`、`isFullscreen`、`isPortrait`。
+
+#### 示例 1：最小倍速切换按钮
+
+```javascript
+// @name Quick Speed Toggle
+// @version 1.0.0
+// @description 添加一个记住状态的 1.0x / 1.5x 切换按钮。
+(function () {
+  if (window.__quickSpeedMounted) return;
+  window.__quickSpeedMounted = true;
+
+  const sv = window.SVPlayer;
+  if (!sv || !sv.root) return;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.style.cssText = [
+    'position: fixed',
+    'bottom: 84px',
+    'right: 16px',
+    'padding: 8px 14px',
+    'border: none',
+    'border-radius: 999px',
+    'background: #1E90FF',
+    'color: #fff',
+    'font-weight: 700',
+    'pointer-events: auto'
+  ].join(';');
+
+  let fast = Boolean(sv.storage.get('quickSpeed.fast', false));
+  const render = () => { btn.textContent = fast ? '1.5x' : '1.0x'; };
+  render();
+
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    fast = !fast;
+    sv.player.setSpeed(fast ? 1.5 : 1.0);
+    sv.storage.set('quickSpeed.fast', fast);
+    render();
+  });
+
+  sv.root.appendChild(btn);
+})();
+```
+
+#### 示例 2：仅全屏显示的事件响应角标
+
+```javascript
+// @name Codec Badge
+// @version 1.0.0
+// @description 仅在全屏模式下显示当前硬/软解与编码信息。
+(function () {
+  if (window.__codecBadgeMounted) return;
+  window.__codecBadgeMounted = true;
+
+  const sv = window.SVPlayer;
+  if (!sv || !sv.root) return;
+
+  const badge = document.createElement('div');
+  badge.style.cssText = [
+    'position: fixed',
+    'bottom: 16px',
+    'left: calc(env(safe-area-inset-left, 0px) + 16px)',
+    'padding: 4px 10px',
+    'border-radius: 999px',
+    'background: rgba(15, 23, 42, 0.72)',
+    'color: #f8fafc',
+    'font-size: 11px',
+    'pointer-events: none',
+    'display: none'
+  ].join(';');
+
+  function update(s) {
+    if (!s.isFullscreen) {
+      badge.style.display = 'none';
+      return;
+    }
+    badge.style.display = 'block';
+    const mode = s.hwdecCurrent && s.hwdecCurrent !== 'no' ? 'HW' : 'SW';
+    badge.textContent = `${mode} · ${s.videoCodec || 'video'}`;
+  }
+
+  sv.events.on('statechange', update);
+  update(sv.player.getState());
+  sv.root.appendChild(badge);
+})();
+```
+
+#### 编写建议
+
+- 开头加防重复挂载标记（如 `if (window.__myScriptMounted) return;`）。
+- 可点击元素记得调用 `ev.stopPropagation()`，避免误触背景手势。
+- 带浮层面板的脚本建议调用 `sv.ui.registerPanelDismiss(fn)`，点击视频空白处可自动关闭面板而不误切换控制栏。
+- 需要跨域请求外部接口时使用 `sv.http.get()` 代替 `fetch()`。
+- 需要选择本地文本文件时使用 `sv.files.pickTextFile()` 代替 `<input type="file">`，读取或保存视频同目录同名文件使用 `sv.files.readSibling()` / `saveSibling()`。
+- 利用 `s.isFullscreen`、`s.isPortrait` 和 `env(safe-area-inset-*)` 适配内联竖屏与横屏全屏布局。
+
+### 打包（Android `arm64-v8a`）
 
 ```bash
-# 静态分析与测试
-flutter analyze
-flutter test
-
-# 推荐打包命令（与 arm64-v8a 完整解码库匹配）
 flutter build apk --release --target-platform android-arm64 --split-per-abi
 ```
 
 产物位置：`build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`
 
-> **已安装手机如何更新默认脚本**：默认脚本仅在首次启动时写入 `SharedPreferences`。升级 APK 后，请在 **Settings → JS Scripts** 删除旧的默认脚本，再点击 **`+ Add` → `Restore Default Scripts`** 即可载入新版脚本。
-
-### 项目结构
-
-```text
-lib/
-  main.dart                   # 入口、道奇蓝主题、MediaKit 初始化
-  models/                     # hwdec_mode、js_script、media_item
-  pages/                      # media_library_page、settings_page、script_editor_page
-  scripts/demo_overlay_script.dart  # 独立默认脚本资源注册与加载
-  services/                   # app_settings、media_scanner、media_file_service、
-                              # thumbnail_service、device_control_service、script_io_service
-  widgets/                    # sv_player_view、sv_menu_sheet、floating_pill、video_thumbnail_view
-assets/
-  icon/                       # SVG 源图标与 PNG 启动图标
-  scripts/                    # svplayer_host.html 与独立 JS 脚本
-android/
-  app/src/main/kotlin/com/yin/svplayer/MainActivity.kt  # 缩略图、存储、设备控制、SAF、HTTP 桥接
-third_party/
-  media_kit_libs_android_video/  # 本地 arm64-v8a 完整解码版 libmpv 覆盖（v1.1.11）
-```
-
-### JS 脚本写法（对比 Tampermonkey）
-
-- **相同点**：标准浏览器端 JavaScript（DOM、CSS、Canvas、`requestAnimationFrame`、`fetch`、WebSocket），通常包在 IIFE `(function () { ... })()` 中；支持解析 `// @name`、`// @version`、`// @description` 注释头。
-- **不同点**：不操作 `<video>` 标签（视频由透明 WebView 下方的原生 `libmpv` 渲染）；不提供 `GM_*` 接口，统一通过 **`window.SVPlayer`**（v0.5.0）与播放器通信；自定义 UI 挂载到 `window.SVPlayer.root`，仅给可点击元素加 `pointer-events: auto`。
-
-### `window.SVPlayer` API 速查（v0.5.0）
-
-| 命名空间 | 方法 / 属性 |
-| :--- | :--- |
-| `SVPlayer.root` | UI 挂载容器（默认 `pointer-events: none`） |
-| `SVPlayer.tapCatcher` | 背景触摸捕获层（手势 / 关闭浮层面板） |
-| `SVPlayer.player` | `play()`、`pause()`、`togglePlay()`、`seek(sec)`、`setSpeed(0.25..8.0)`、`getState()` |
-| `SVPlayer.device` | `getVolume()`、`setVolume(0..1)`、`getBrightness()`、`setBrightness(0.01..1)`、`getBattery()`、`refresh()` |
-| `SVPlayer.storage` | `get(key, defaultValue)`、`set(key, value)`（防抖持久化键值存储） |
-| `SVPlayer.ui` | `toggleControls()`、`toggleFullscreen()`、`registerPanelDismiss(fn)`、`dismissPanels(exceptFn)` |
-| `SVPlayer.files` | `pickTextFile()`、`readSibling(extensions)`、`saveSibling(extension, content)`（白名单：`xml`/`json`/`ass`/`ssa`/`srt`/`vtt`/`lrc`，上限 8 MB，禁止覆盖当前视频） |
-| `SVPlayer.http` | `get(url, headers)`（原生免 CORS `http`/`https` GET，支持 gzip 与 zlib/raw deflate，上限 5 MB） |
-| `SVPlayer.events` | `on(event, cb)`（返回取消订阅函数）、`off(event, cb)` — 支持 `statechange`、`play`、`pause`、`ratechange`、`hwdecchange`、`volumechange`、`brightnesschange` |
-| `SVPlayer.utils` | `formatTime(seconds)` |
-
-`SVPlayer.player.getState()` 返回字段：
-`position`、`duration`、`rate`、`playing`、`hwdecCurrent`、`videoCodec`、`audioCodec`、`title`、`volume`、`brightness`、`batteryLevel`、`batteryCharging`、`controlsVisible`、`isFullscreen`、`isPortrait`。
-
-### 最小脚本示例
-
-```javascript
-// @name Quick Speed Toggle
-// @version 1.0.0
-// @description Adds a compact 1.5x toggle button.
-(function () {
-  if (window.__myOverlayMounted) return;
-  window.__myOverlayMounted = true;
-
-  const sv = window.SVPlayer;
-  if (!sv || !sv.root) return;
-
-  const badge = document.createElement('button');
-  badge.type = 'button';
-  badge.textContent = '1.5x';
-  badge.style.cssText = 'position:fixed;bottom:84px;right:16px;padding:8px 12px;border:none;border-radius:999px;background:#1E90FF;color:#fff;font-weight:700;pointer-events:auto;';
-  badge.addEventListener('click', function (ev) {
-    ev.stopPropagation();
-    const next = sv.player.getState().rate === 1.5 ? 1.0 : 1.5;
-    sv.player.setSpeed(next);
-    sv.storage.set('myScript.rate', next);
-  });
-  sv.root.appendChild(badge);
-})();
-```
-
-> **安全与限制说明**：同目录文件读写限制为文本/字幕/弹幕白名单后缀（上限 8 MB）且禁止覆盖当前视频；脚本导入上限 2 MB、HTTP 响应上限 5 MB，跨源重定向自动剔除 `Authorization`/`Cookie`；已禁用 Android 系统备份（`allowBackup="false"`）。
+（若本地存在 `android/key.properties` 会自动使用对应正式签名，否则回退为 debug 签名。）
