@@ -87,6 +87,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   String? _error;
   String _query = '';
   String? _browsePath;
+  final List<String?> _folderHistory = [];
   Set<String> _lastExtensions = const {};
 
   @override
@@ -233,6 +234,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         _items = result;
         if (!pathStillValid) {
           _browsePath = null;
+          _folderHistory.clear();
         }
         _loading = false;
       });
@@ -467,7 +469,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
 
   void _setFolderMode(bool folderMode) {
     if (!folderMode) {
-      setState(() => _browsePath = null);
+      setState(() {
+        _browsePath = null;
+        _folderHistory.clear();
+      });
     }
     widget.settings.setFolderView(folderMode);
   }
@@ -810,26 +815,34 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     });
   }
 
+  void _openFolder(String path) {
+    if (_browsePath == path) return;
+    setState(() {
+      _folderHistory.add(_browsePath);
+      _browsePath = path;
+    });
+  }
+
+  void _jumpToBreadcrumb(String? path) {
+    if (_browsePath == path) return;
+    setState(() {
+      _folderHistory.clear();
+      _browsePath = path;
+    });
+  }
+
   void _goUpFolder() {
-    final browse = _browsePath;
-    if (browse == null) return;
-    final norm = _normalizePath(browse);
-    final resolved = _resolveStorageRoot(norm);
-    if (resolved != null && norm == resolved.rootPath) {
-      setState(() => _browsePath = null);
-      return;
+    if (_browsePath == null) return;
+    String? previous;
+    while (_folderHistory.isNotEmpty) {
+      final candidate = _folderHistory.removeLast();
+      if (candidate == null ||
+          _items.any((item) => _isInsideDirectory(item.path, candidate))) {
+        previous = candidate;
+        break;
+      }
     }
-    final parent = _normalizePath(p.dirname(norm));
-    if (parent.isEmpty || parent == norm || parent == '/') {
-      setState(() => _browsePath = null);
-      return;
-    }
-    if (resolved != null &&
-        parent.length < resolved.rootPath.length) {
-      setState(() => _browsePath = null);
-      return;
-    }
-    setState(() => _browsePath = parent);
+    setState(() => _browsePath = previous);
   }
 
   Widget _buildBreadcrumbBar(ColorScheme colorScheme) {
@@ -863,7 +876,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
               InkWell(
                 borderRadius: BorderRadius.circular(6),
                 onTap: widget.settings.isFolderView
-                    ? () => setState(() => _browsePath = segments[i].path)
+                    ? () => _jumpToBreadcrumb(segments[i].path)
                     : null,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
@@ -1249,7 +1262,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
             ),
             isThreeLine: true,
             trailing: const Icon(Icons.chevron_right),
-            onTap: () => setState(() => _browsePath = group.path),
+            onTap: () => _openFolder(group.path),
           );
         }
 
@@ -1318,7 +1331,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
           final group = groups[index];
           return InkWell(
             borderRadius: BorderRadius.circular(10),
-            onTap: () => setState(() => _browsePath = group.path),
+            onTap: () => _openFolder(group.path),
             child: Card(
               margin: EdgeInsets.zero,
               clipBehavior: Clip.antiAlias,

@@ -4,6 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:svplayer/main.dart';
 import 'package:svplayer/models/hwdec_mode.dart';
 import 'package:svplayer/models/js_script.dart';
+import 'package:svplayer/models/media_item.dart';
+import 'package:svplayer/pages/media_library_page.dart';
 import 'package:svplayer/services/app_settings.dart';
 import 'package:svplayer/services/media_scanner.dart';
 import 'package:svplayer/services/script_io_service.dart';
@@ -301,4 +303,70 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('SVPlayer Library'), findsOneWidget);
   });
+
+  testWidgets('back from nested folder returns directly to All Folders', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final settings = AppSettings.fromPrefs(
+      prefs,
+      initialScripts: _sampleScripts(),
+    );
+    await settings.setFolderView(true);
+
+    final scanner = _FakeMediaScanner(
+      items: [
+        MediaItem.fromStat(
+          path: '/storage/emulated/0/Movies/Anime/S1/ep01.mp4',
+          sizeBytes: 1024 * 1024,
+          modifiedAt: DateTime(2026, 12, 1),
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaLibraryPage(settings: settings, scanner: scanner),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('S1'), findsOneWidget);
+    await tester.tap(find.text('S1'));
+    await tester.pump();
+    expect(find.text('ep01.mp4'), findsOneWidget);
+
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+
+    expect(find.text('S1'), findsOneWidget);
+    expect(find.text('ep01.mp4'), findsNothing);
+  });
+}
+
+class _FakeMediaScanner extends MediaScanner {
+  const _FakeMediaScanner({required this.items});
+
+  final List<MediaItem> items;
+
+  @override
+  Future<List<StorageVolumeInfo>> discoverStorageVolumes() async => const [
+        StorageVolumeInfo(
+          path: '/storage/emulated/0',
+          label: 'Internal Storage',
+          isRemovable: false,
+          canList: true,
+        ),
+      ];
+
+  @override
+  Future<List<MediaItem>> scanLocalMedia({
+    required Set<String> extensions,
+    List<String>? roots,
+    bool? includeMediaStore,
+    int maxDepth = 6,
+  }) async =>
+      items;
 }
