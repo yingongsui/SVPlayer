@@ -1223,9 +1223,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     for (final server in widget.settings.webDavServers) {
       if (_offlineWebDavIds.contains(server.id)) continue;
       final indexed = _webDavIndexedFolders[server.id];
-      if (server.indexSubfolders && indexed != null && indexed.isNotEmpty) {
-        if (!isFolderMode) {
+      if (server.indexSubfolders && indexed != null) {
+        if (!isFolderMode || indexed.isEmpty) {
           // In Files mode, indexed WebDAV videos are flattened into _visibleFiles().
+          // When indexing found no video files, hide the server from the main screen.
           continue;
         }
         final sorted = List<WebDavIndexedFolder>.from(indexed);
