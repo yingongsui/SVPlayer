@@ -5,10 +5,12 @@ import 'package:svplayer/main.dart';
 import 'package:svplayer/models/hwdec_mode.dart';
 import 'package:svplayer/models/js_script.dart';
 import 'package:svplayer/models/media_item.dart';
+import 'package:svplayer/models/webdav_server.dart';
 import 'package:svplayer/pages/media_library_page.dart';
 import 'package:svplayer/services/app_settings.dart';
 import 'package:svplayer/services/media_scanner.dart';
 import 'package:svplayer/services/script_io_service.dart';
+import 'package:svplayer/services/webdav_service.dart';
 
 List<JsScript> _sampleScripts() => const [
       JsScript(
@@ -58,6 +60,29 @@ void main() {
       final removed = await settings.removeCustomExtension('.MYVID');
       expect(removed, isTrue);
       expect(settings.customExtensions, ['dat', 'bin']);
+
+      // Removing a built-in extension hides it and persists across reloads.
+      final hidBuiltIn = await settings.removeExtension('.RMVB');
+      expect(hidBuiltIn, isTrue);
+      expect(settings.allExtensions.contains('rmvb'), isFalse);
+      expect(settings.disabledDefaultExtensions, {'rmvb'});
+
+      final reloaded = AppSettings.fromPrefs(prefs);
+      expect(reloaded.allExtensions.contains('rmvb'), isFalse);
+      expect(reloaded.disabledDefaultExtensions, {'rmvb'});
+
+      // Re-adding a removed built-in extension restores it.
+      final reAdded = await reloaded.addCustomExtensions('rmvb');
+      expect(reAdded, ['rmvb']);
+      expect(reloaded.allExtensions.contains('rmvb'), isTrue);
+      expect(reloaded.customExtensions.contains('rmvb'), isFalse);
+
+      // Removing multiple built-ins and restoring all works.
+      await reloaded.removeExtension('ts');
+      await reloaded.removeExtension('avi');
+      expect(await reloaded.restoreDefaultExtensions(), 2);
+      expect(reloaded.allExtensions.contains('ts'), isTrue);
+      expect(reloaded.allExtensions.contains('avi'), isTrue);
     });
 
     test('persists grid view, folder view, sort mode, and script toggles', () async {
@@ -68,13 +93,13 @@ void main() {
         initialScripts: _sampleScripts(),
       );
 
-      expect(settings.isGridView, isFalse);
-      await settings.setGridView(true);
       expect(settings.isGridView, isTrue);
+      await settings.setGridView(false);
+      expect(settings.isGridView, isFalse);
 
-      expect(settings.isFolderView, isFalse);
-      await settings.setFolderView(true);
       expect(settings.isFolderView, isTrue);
+      await settings.setFolderView(false);
+      expect(settings.isFolderView, isFalse);
 
       expect(settings.sortMode, LibrarySortMode.dateDesc);
       await settings.setSortMode(LibrarySortMode.nameAsc);
@@ -216,24 +241,32 @@ void main() {
     await tester.pumpWidget(SvPlayerApp(settings: settings));
     await tester.pump();
 
-    expect(find.text('SVPlayer Library'), findsOneWidget);
+    expect(find.text('SVPlayer'), findsOneWidget);
     expect(find.byIcon(Icons.search), findsOneWidget);
-    expect(find.byIcon(Icons.view_list), findsOneWidget);
-    expect(find.text('All Storage'), findsOneWidget);
+    expect(find.byIcon(Icons.grid_view), findsOneWidget);
+    expect(find.text('All Folders'), findsOneWidget);
 
-    await tester.tap(find.byIcon(Icons.view_list));
+    await tester.tap(find.byIcon(Icons.grid_view));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('All Files'), findsOneWidget);
     expect(find.text('Folders'), findsOneWidget);
-    expect(find.text('List'), findsOneWidget);
+    expect(find.text('Files'), findsOneWidget);
     expect(find.text('Grid'), findsOneWidget);
+    expect(find.text('List'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Folders')).dy,
+      lessThan(tester.getTopLeft(find.text('Files')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('Grid')).dy,
+      lessThan(tester.getTopLeft(find.text('List')).dy),
+    );
     expect(find.text('Name (A-Z)'), findsOneWidget);
     expect(find.text('Size (Largest)'), findsOneWidget);
-    await tester.tap(find.text('Folders'));
+    await tester.tap(find.text('Files'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('All Folders'), findsOneWidget);
+    expect(find.text('All Storage'), findsOneWidget);
 
     await tester.tap(find.byIcon(Icons.settings_outlined).first);
     await tester.pumpAndSettle();
@@ -252,8 +285,10 @@ void main() {
       scrollable: find.byType(Scrollable).first,
     );
     expect(find.text('Speed Ball (0.25x-8x)'), findsOneWidget);
-    expect(find.text('Edit'), findsWidgets);
-    expect(find.text('Delete'), findsWidgets);
+    expect(find.text('Edit'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    expect(find.byIcon(Icons.edit_outlined), findsWidgets);
+    expect(find.byIcon(Icons.delete_outline), findsWidgets);
     await tester.scrollUntilVisible(
       find.text('Top Status Bar'),
       200,
@@ -267,11 +302,11 @@ void main() {
     );
     expect(find.text('Touch Gestures'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('Custom Video Extensions'),
+      find.text('Video Extensions'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(find.text('Custom Video Extensions'), findsOneWidget);
+    expect(find.text('Video Extensions'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('About'),
       200,
@@ -301,7 +336,7 @@ void main() {
     await tester.pump();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('SVPlayer Library'), findsOneWidget);
+    expect(find.text('SVPlayer'), findsOneWidget);
   });
 
   testWidgets('back from nested folder returns directly to All Folders', (
@@ -343,6 +378,213 @@ void main() {
 
     expect(find.text('S1'), findsOneWidget);
     expect(find.text('ep01.mp4'), findsNothing);
+  });
+
+  group('WebDAV', () {
+    test('parses PROPFIND XML responses and skips requested directory', () {
+      const xml = '''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/Movies/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/Movies/Anime%20S1/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:displayname>Anime S1</D:displayname>
+        <D:resourcetype><D:collection/></D:resourcetype>
+        <D:getlastmodified>Sat, 26 Dec 2026 10:00:00 GMT</D:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/Movies/demo%2001.mkv</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getcontentlength>1048576</D:getcontentlength>
+        <D:getcontenttype>video/x-matroska</D:getcontenttype>
+        <D:getlastmodified>Sun, 27 Dec 2026 08:30:00 GMT</D:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>''';
+
+      final entries = WebDavService.parsePropfindXml(
+        xml,
+        Uri.parse('https://nas.local/dav/Movies/'),
+      );
+      expect(entries.length, 2);
+      expect(entries[0].isDirectory, isTrue);
+      expect(entries[0].name, 'Anime S1');
+      expect(entries[1].isDirectory, isFalse);
+      expect(entries[1].name, 'demo 01.mkv');
+      expect(entries[1].sizeBytes, 1048576);
+      expect(entries[1].extension, 'mkv');
+    });
+
+    test('preserves non-default port when server omits it in absolute href', () {
+      const xml = '''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>http://192.168.8.1/disk1_part1/ONE/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>http://192.168.8.1/disk1_part1/ONE/video%2001.mp4</D:href>
+    <D:propstat>
+      <D:prop><D:getcontentlength>2048</D:getcontentlength></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>''';
+
+      final entries = WebDavService.parsePropfindXml(
+        xml,
+        Uri.parse('http://192.168.8.1:6008/disk1_part1/ONE/'),
+      );
+      expect(entries.length, 1);
+      expect(
+        entries.first.url,
+        'http://192.168.8.1:6008/disk1_part1/ONE/video%2001.mp4',
+      );
+    });
+
+    test('persists WebDAV server metadata without passwords', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final settings = AppSettings.fromPrefs(prefs);
+
+      const server = WebDavServer(
+        id: 'webdav.test',
+        name: 'Home NAS',
+        url: 'https://nas.local:5006/dav/',
+        username: 'alice',
+        allowSelfSigned: true,
+      );
+      await settings.addWebDavServer(server);
+      expect(settings.webDavServers.length, 1);
+      expect(settings.getWebDavServer('webdav.test')?.normalizedUrl,
+          'https://nas.local:5006/dav');
+      expect(settings.webDavServers.first.toJson().containsKey('password'),
+          isFalse);
+
+      await settings.updateWebDavServer(server.copyWith(name: 'Office NAS'));
+      expect(settings.getWebDavServer('webdav.test')?.name, 'Office NAS');
+
+      await settings.deleteWebDavServer('webdav.test');
+      expect(settings.webDavServers, isEmpty);
+    });
+
+    testWidgets('shows WebDAV servers in All Folders without AppBar cloud icon', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final settings = AppSettings.fromPrefs(
+        prefs,
+        initialScripts: _sampleScripts(),
+      );
+      await settings.setFolderView(true);
+      await settings.addWebDavServer(
+        const WebDavServer(
+          id: 'webdav.router',
+          name: 'OpenWrt WebDAV',
+          url: 'http://192.168.8.1:6008/disk1_part1/ONE',
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaLibraryPage(
+            settings: settings,
+            scanner: const _FakeMediaScanner(items: []),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
+      expect(find.text('OpenWrt WebDAV'), findsOneWidget);
+      expect(find.text('WEBDAV'), findsNothing);
+    });
+
+    test('persists indexSubfolders and fetchRemoteThumbnails toggles', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final settings = AppSettings.fromPrefs(
+        prefs,
+        initialScripts: _sampleScripts(),
+      );
+
+      await settings.addWebDavServer(
+        const WebDavServer(
+          id: 'webdav.lan',
+          name: 'LAN Router',
+          url: 'http://192.168.8.1:6008/disk1_part1/ONE',
+          indexSubfolders: true,
+          fetchRemoteThumbnails: true,
+        ),
+      );
+
+      final reloaded = AppSettings.fromPrefs(
+        prefs,
+        initialScripts: _sampleScripts(),
+      );
+      final server = reloaded.getWebDavServer('webdav.lan');
+      expect(server, isNotNull);
+      expect(server!.indexSubfolders, isTrue);
+      expect(server.fetchRemoteThumbnails, isTrue);
+
+      final defaults = WebDavServer.fromJson(const {
+        'id': 'webdav.old',
+        'name': 'Old',
+        'url': 'https://example.com/dav',
+      });
+      expect(defaults.indexSubfolders, isFalse);
+      expect(defaults.fetchRemoteThumbnails, isFalse);
+    });
+  });
+
+  test('AppSettings tracks playback progress ratio safely', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final settings = AppSettings.fromPrefs(
+      prefs,
+      initialScripts: _sampleScripts(),
+    );
+
+    await settings.savePlaybackPosition(
+      mediaPath: '/storage/emulated/0/Movies/sample.mp4',
+      position: const Duration(seconds: 30),
+      duration: const Duration(seconds: 120),
+    );
+    expect(
+      settings.getPlaybackProgress('/storage/emulated/0/Movies/sample.mp4'),
+      closeTo(0.25, 0.001),
+    );
+
+    await settings.movePlaybackPosition(
+      '/storage/emulated/0/Movies/sample.mp4',
+      '/storage/emulated/0/Movies/renamed.mp4',
+    );
+    expect(
+      settings.getPlaybackProgress('/storage/emulated/0/Movies/sample.mp4'),
+      isNull,
+    );
+    expect(
+      settings.getPlaybackProgress('/storage/emulated/0/Movies/renamed.mp4'),
+      closeTo(0.25, 0.001),
+    );
   });
 }
 

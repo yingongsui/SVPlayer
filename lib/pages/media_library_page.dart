@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
 import '../models/media_item.dart';
+import '../models/webdav_server.dart';
 import '../services/app_settings.dart';
 import '../services/media_file_service.dart';
 import '../services/media_scanner.dart';
@@ -14,6 +15,9 @@ import '../widgets/sv_menu_sheet.dart';
 import '../widgets/sv_player_view.dart';
 import '../widgets/video_thumbnail_view.dart';
 import 'settings_page.dart';
+import '../services/secret_store.dart';
+import '../services/thumbnail_service.dart';
+import '../services/webdav_service.dart';
 
 class _BreadcrumbSegment {
   const _BreadcrumbSegment({
@@ -82,12 +86,26 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   bool _loading = true;
   bool _permissionGranted = true;
   bool _allFilesGranted = false;
+  bool _permissionBannerDismissed = false;
   bool _searchActive = false;
   int _scanGeneration = 0;
   String? _error;
   String _query = '';
   String? _browsePath;
   final List<String?> _folderHistory = [];
+  WebDavServer? _activeWebDavServer;
+  String _activeWebDavPassword = '';
+  String _webDavDirUrl = '';
+  final List<String> _webDavDirHistory = [];
+  List<WebDavEntry> _webDavEntries = const [];
+  bool _webDavLoading = false;
+  String? _webDavError;
+  int _webDavLoadGen = 0;
+  final Map<String, List<WebDavIndexedFolder>> _webDavIndexedFolders = {};
+  final Map<String, String> _webDavPasswords = {};
+  final Set<String> _webDavIndexingIds = {};
+  final Set<String> _offlineWebDavIds = {};
+  int _webDavIndexGen = 0;
   Set<String> _lastExtensions = const {};
 
   @override
@@ -109,7 +127,9 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
 
   Future<void> _restoreSystemUi() async {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    // Passing an empty list restores SCREEN_ORIENTATION_UNSPECIFIED so Android
+    // respects the user's system Auto-Rotate lock instead of forcing rotation.
+    await SystemChrome.setPreferredOrientations(const []);
   }
 
   Future<void> _togglePlayerFullscreen() async {
@@ -138,6 +158,34 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   }
 
   void _handleSettingsChanged() {
+    final currentIds = widget.settings.webDavServers.map((s) => s.id).toSet();
+    _webDavIndexedFolders.removeWhere((id, _) => !currentIds.contains(id));
+    _webDavPasswords.removeWhere((id, _) => !currentIds.contains(id));
+    _offlineWebDavIds.removeWhere((id) => !currentIds.contains(id));
+    var needsIndexRefresh = false;
+    for (final server in widget.settings.webDavServers) {
+      if (!server.indexSubfolders) {
+        _webDavIndexedFolders.remove(server.id);
+      } else if (!_webDavIndexedFolders.containsKey(server.id) &&
+          !_webDavIndexingIds.contains(server.id)) {
+        needsIndexRefresh = true;
+      }
+    }
+
+    if (_activeWebDavServer != null) {
+      final updated = widget.settings.getWebDavServer(_activeWebDavServer!.id);
+      if (updated == null) {
+        _activeWebDavServer = null;
+        _activeWebDavPassword = '';
+        _webDavDirUrl = '';
+        _webDavDirHistory.clear();
+        _webDavEntries = const [];
+        _webDavLoading = false;
+        _webDavError = null;
+      } else {
+        _activeWebDavServer = updated;
+      }
+    }
     final currentExts = widget.settings.allExtensions;
     if (currentExts.length != _lastExtensions.length ||
         !currentExts.containsAll(_lastExtensions)) {
@@ -145,6 +193,9 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       _scan();
     } else if (mounted) {
       setState(() {});
+      if (needsIndexRefresh) {
+        _refreshWebDavIndexes(force: false);
+      }
     }
   }
 
@@ -152,7 +203,95 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     if (Platform.isAndroid) {
       await _checkAndRequestPermissions(requestIfNeeded: true);
     }
-    await _scan();
+    await _loadCachedWebDavIndexes();
+    await _scan(refreshWebDav: false);
+    _refreshWebDavIndexes(force: true, notifyOffline: false);
+  }
+
+  Future<void> _loadCachedWebDavIndexes() async {
+    final servers = widget.settings.webDavServers
+        .where((s) => s.indexSubfolders)
+        .toList();
+    if (servers.isEmpty) return;
+    final loadedFolders = <String, List<WebDavIndexedFolder>>{};
+    final loadedPasswords = <String, String>{};
+    for (final server in servers) {
+      final cached = await WebDavService.loadCachedIndex(server);
+      if (cached != null) {
+        loadedFolders[server.id] = cached;
+      }
+      loadedPasswords[server.id] =
+          await SecretStore.instance.readWebDavPassword(server.id);
+    }
+    if (!mounted) return;
+    setState(() {
+      _webDavIndexedFolders.addAll(loadedFolders);
+      _webDavPasswords.addAll(loadedPasswords);
+    });
+  }
+
+  Future<void> _refreshWebDavIndexes({
+    required bool force,
+    bool notifyOffline = false,
+  }) async {
+    final targets = widget.settings.webDavServers
+        .where((s) =>
+            force ||
+            (s.indexSubfolders && !_webDavIndexedFolders.containsKey(s.id)))
+        .toList();
+    if (targets.isEmpty) return;
+    final gen = ++_webDavIndexGen;
+    final exts = widget.settings.allExtensions;
+    for (final server in targets) {
+      if (!mounted || gen != _webDavIndexGen) return;
+      setState(() {
+        _webDavIndexingIds.add(server.id);
+      });
+      try {
+        final password =
+            await SecretStore.instance.readWebDavPassword(server.id);
+        await WebDavService.testConnection(server, password: password);
+        if (!mounted || gen != _webDavIndexGen) return;
+        if (_offlineWebDavIds.remove(server.id)) {
+          _webDavPasswords[server.id] = password;
+          setState(() {});
+        }
+        if (server.indexSubfolders) {
+          final folders = await WebDavService.scanRecursive(
+            server,
+            password: password,
+            extensions: exts,
+          );
+          await WebDavService.saveCachedIndex(server, folders);
+          if (!mounted || gen != _webDavIndexGen) return;
+          setState(() {
+            _webDavPasswords[server.id] = password;
+            _webDavIndexedFolders[server.id] = folders;
+          });
+        } else {
+          _webDavPasswords[server.id] = password;
+        }
+      } catch (_) {
+        // Keep the disk cache intact for instant reconnect; only hide offline
+        // WebDAV files/folders from the library until reachable again.
+        if (!mounted || gen != _webDavIndexGen) return;
+        final markedOffline = _offlineWebDavIds.add(server.id);
+        if (markedOffline) {
+          setState(() {});
+        }
+        if (notifyOffline) {
+          FloatingPill.show(
+            context,
+            '${server.name} offline - hidden until reconnected',
+          );
+        }
+      } finally {
+        _webDavIndexingIds.remove(server.id);
+        if (mounted) {
+          setState(() {});
+        }
+      }
+    }
   }
 
   Future<void> _checkAndRequestPermissions({
@@ -210,7 +349,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     }
   }
 
-  Future<void> _scan() async {
+  Future<void> _scan({bool refreshWebDav = true}) async {
+    if (refreshWebDav) {
+      _refreshWebDavIndexes(force: true, notifyOffline: true);
+    }
     final gen = ++_scanGeneration;
     if (mounted) {
       setState(() {
@@ -297,15 +439,41 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
 
   List<_BreadcrumbSegment> _buildBreadcrumbs() {
     final isFolderMode = widget.settings.isFolderView;
-    if (!isFolderMode) {
-      return const [
-        _BreadcrumbSegment(label: 'All Storage', path: null),
-      ];
+    final rootLabel = isFolderMode ? 'All Folders' : 'All Storage';
+    final segments = <_BreadcrumbSegment>[
+      _BreadcrumbSegment(label: rootLabel, path: null),
+    ];
+
+    final davServer = _activeWebDavServer;
+    if (davServer != null) {
+      segments.add(
+        _BreadcrumbSegment(label: davServer.name, path: davServer.directoryUrl),
+      );
+      final baseUri = Uri.tryParse(davServer.directoryUrl);
+      final curUri = Uri.tryParse(_webDavDirUrl);
+      if (baseUri != null && curUri != null) {
+        final baseSegs = baseUri.pathSegments.where((s) => s.isNotEmpty).toList();
+        final curSegs = curUri.pathSegments.where((s) => s.isNotEmpty).toList();
+        final builtSegs = [...baseSegs];
+        for (var i = baseSegs.length; i < curSegs.length; i++) {
+          final seg = curSegs[i];
+          builtSegs.add(seg);
+          final running = baseUri.replace(path: '/${builtSegs.join('/')}/');
+          String label;
+          try {
+            label = Uri.decodeComponent(seg);
+          } catch (_) {
+            label = seg;
+          }
+          segments.add(_BreadcrumbSegment(label: label, path: running.toString()));
+        }
+      }
+      return segments;
     }
 
-    final segments = <_BreadcrumbSegment>[
-      const _BreadcrumbSegment(label: 'All Folders', path: null),
-    ];
+    if (!isFolderMode) {
+      return segments;
+    }
 
     final browse = _browsePath;
     if (browse == null) return segments;
@@ -375,13 +543,93 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     return sorted;
   }
 
+  bool _isSdCardPath(String path) {
+    final resolved = _resolveStorageRoot(path);
+    if (resolved == null) return false;
+    final normRoot = _normalizePath(resolved.rootPath);
+    for (final volume in _volumes) {
+      if (_normalizePath(volume.path) == normRoot) {
+        return volume.isRemovable;
+      }
+    }
+    return resolved.label == 'SD Card';
+  }
+
+  _SourceBadgeType _sourceBadgeForPath(String path) {
+    return _isSdCardPath(path) ? _SourceBadgeType.sdCard : _SourceBadgeType.none;
+  }
+
+  bool _allowRemoteThumbnailsFor(MediaItem item) {
+    final id = item.webdavServerId;
+    if (id == null) return false;
+    return widget.settings.getWebDavServer(id)?.fetchRemoteThumbnails ?? false;
+  }
+
+  Future<void> _showRemoteMediaContextMenu(MediaItem item) async {
+    final action = await showSvMenuSheet<String>(
+      context: context,
+      title: item.name,
+      subtitle: '${item.formattedSize} - ${item.formattedDate}',
+      builder: (sheetContext) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SvMenuItemTile(
+            icon: Icons.play_arrow_rounded,
+            title: 'Play Stream',
+            onTap: () => Navigator.of(sheetContext).pop('play'),
+          ),
+          SvMenuItemTile(
+            icon: Icons.copy_outlined,
+            title: 'Copy Stream URL',
+            onTap: () => Navigator.of(sheetContext).pop('copy'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'play') {
+      _openPlayer(item);
+    } else if (action == 'copy') {
+      await Clipboard.setData(ClipboardData(text: item.path));
+      if (!mounted) return;
+      FloatingPill.show(context, 'Copied stream URL');
+    }
+  }
+
   List<MediaItem> _visibleFiles() {
-    var base = _items;
+    var base = List<MediaItem>.from(_items);
     if (widget.settings.isFolderView && _browsePath != null) {
       final targetNorm = _normalizePath(_browsePath!);
       base = base
           .where((item) => _normalizePath(p.dirname(item.path)) == targetNorm)
           .toList();
+    } else if (!widget.settings.isFolderView) {
+      // In Files mode, flatten videos from WebDAV servers that have recursive
+      // indexing enabled right into the unified file list/grid.
+      for (final server in widget.settings.webDavServers) {
+        if (!server.indexSubfolders) continue;
+        if (_offlineWebDavIds.contains(server.id)) continue;
+        final indexed = _webDavIndexedFolders[server.id];
+        if (indexed == null || indexed.isEmpty) continue;
+        final headers = _webDavHeadersFor(server);
+        for (final folder in indexed) {
+          for (final entry in folder.videos) {
+            base.add(
+              MediaItem.fromWebDav(
+                url: entry.url,
+                name: entry.name,
+                sizeBytes: entry.sizeBytes,
+                modifiedAt: entry.modifiedAt,
+                folderName: folder.name,
+                httpHeaders: headers,
+                allowSelfSignedTls: server.allowSelfSigned,
+                webdavServerId: server.id,
+              ),
+            );
+          }
+        }
+      }
     }
     if (_query.isNotEmpty) {
       final lower = _query.toLowerCase();
@@ -445,26 +693,78 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   Future<void> _openSettings() async {
     final prevGranted = _permissionGranted;
     final prevAllFiles = _allFilesGranted;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => SettingsPage(settings: widget.settings),
+    final remoteItem = await Navigator.of(context).push<MediaItem>(
+      MaterialPageRoute<MediaItem>(
+        builder: (_) => SettingsPage(
+          settings: widget.settings,
+          initialAllFilesGranted: _allFilesGranted,
+          initialVolumes: _volumes,
+        ),
       ),
     );
-    if (Platform.isAndroid && mounted) {
+    if (!mounted) return;
+    if (remoteItem != null) {
+      _openPlayer(remoteItem);
+      return;
+    }
+    if (Platform.isAndroid) {
       await _checkAndRequestPermissions();
       if ((!prevGranted && _permissionGranted) ||
           (!prevAllFiles && _allFilesGranted)) {
         await _scan();
       }
     }
+    await _loadCachedWebDavIndexes();
+    if (_offlineWebDavIds.isNotEmpty) {
+      _refreshWebDavIndexes(force: true, notifyOffline: false);
+    }
   }
 
-  void _openPlayer(MediaItem item) {
+  void _openPlayer(MediaItem item, {bool keepFullscreen = false}) {
     setState(() {
       _activeMediaItem = item;
-      _isPlayerFullscreen = false;
+      if (!keepFullscreen) {
+        _isPlayerFullscreen = false;
+      }
       _playerAspectRatio = 16 / 9;
     });
+  }
+
+  List<MediaItem> _activePlaylist() {
+    final activeDav = _activeWebDavServer;
+    if (activeDav != null) {
+      final visible = _visibleWebDavEntries();
+      final headers = _webDavHeadersFor(activeDav);
+      final folderLabel = _currentWebDavFolderLabel(activeDav);
+      return visible.videos
+          .map(
+            (entry) => MediaItem.fromWebDav(
+              url: entry.url,
+              name: entry.name,
+              sizeBytes: entry.sizeBytes,
+              modifiedAt: entry.modifiedAt,
+              folderName: folderLabel,
+              httpHeaders: headers,
+              allowSelfSignedTls: activeDav.allowSelfSigned,
+              webdavServerId: activeDav.id,
+            ),
+          )
+          .toList();
+    }
+    if (_activeMediaItem == null) return const [];
+    return _visibleFiles();
+  }
+
+  void _playAdjacent(int delta) {
+    final current = _activeMediaItem;
+    if (current == null) return;
+    final playlist = _activePlaylist();
+    if (playlist.length <= 1) return;
+    final idx = playlist.indexWhere((e) => e.path == current.path);
+    if (idx < 0) return;
+    final nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= playlist.length) return;
+    _openPlayer(playlist[nextIdx], keepFullscreen: _isPlayerFullscreen);
   }
 
   void _setFolderMode(bool folderMode) {
@@ -495,15 +795,6 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
             children: [
               const SvMenuSectionLabel('Mode'),
               SvMenuItemTile(
-                icon: Icons.video_file_outlined,
-                title: 'All Files',
-                selected: !isFolderMode,
-                onTap: () {
-                  _setFolderMode(false);
-                  Navigator.of(sheetContext).pop();
-                },
-              ),
-              SvMenuItemTile(
                 icon: Icons.folder_outlined,
                 title: 'Folders',
                 selected: isFolderMode,
@@ -512,23 +803,32 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                   Navigator.of(sheetContext).pop();
                 },
               ),
-              const SvMenuDivider(),
-              const SvMenuSectionLabel('Layout'),
               SvMenuItemTile(
-                icon: Icons.view_list,
-                title: 'List',
-                selected: !isGrid,
+                icon: Icons.video_file_outlined,
+                title: 'Files',
+                selected: !isFolderMode,
                 onTap: () {
-                  widget.settings.setGridView(false);
+                  _setFolderMode(false);
                   Navigator.of(sheetContext).pop();
                 },
               ),
+              const SvMenuDivider(),
+              const SvMenuSectionLabel('Layout'),
               SvMenuItemTile(
                 icon: Icons.grid_view,
                 title: 'Grid',
                 selected: isGrid,
                 onTap: () {
                   widget.settings.setGridView(true);
+                  Navigator.of(sheetContext).pop();
+                },
+              ),
+              SvMenuItemTile(
+                icon: Icons.view_list,
+                title: 'List',
+                selected: !isGrid,
+                onTap: () {
+                  widget.settings.setGridView(false);
                   Navigator.of(sheetContext).pop();
                 },
               ),
@@ -824,6 +1124,17 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   }
 
   void _jumpToBreadcrumb(String? path) {
+    if (_activeWebDavServer != null) {
+      if (path == null) {
+        _closeWebDavBrowser();
+        return;
+      }
+      final target = path.endsWith('/') ? path : '$path/';
+      if (target == _webDavDirUrl) return;
+      _webDavDirHistory.clear();
+      _loadWebDavDirectory(target);
+      return;
+    }
     if (_browsePath == path) return;
     setState(() {
       _folderHistory.clear();
@@ -875,7 +1186,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                 ),
               InkWell(
                 borderRadius: BorderRadius.circular(6),
-                onTap: widget.settings.isFolderView
+                onTap: widget.settings.isFolderView || _activeWebDavServer != null
                     ? () => _jumpToBreadcrumb(segments[i].path)
                     : null,
                 child: Padding(
@@ -900,6 +1211,279 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     );
   }
 
+  List<({WebDavServer server, WebDavIndexedFolder? folder})>
+      _visibleWebDavEntriesAtRoot() {
+    if (_browsePath != null) {
+      return const [];
+    }
+    final isFolderMode = widget.settings.isFolderView;
+    final lower = _query.toLowerCase();
+    final rows = <({WebDavServer server, WebDavIndexedFolder? folder})>[];
+
+    for (final server in widget.settings.webDavServers) {
+      if (_offlineWebDavIds.contains(server.id)) continue;
+      final indexed = _webDavIndexedFolders[server.id];
+      if (server.indexSubfolders && indexed != null && indexed.isNotEmpty) {
+        if (!isFolderMode) {
+          // In Files mode, indexed WebDAV videos are flattened into _visibleFiles().
+          continue;
+        }
+        final sorted = List<WebDavIndexedFolder>.from(indexed);
+        switch (widget.settings.sortMode) {
+          case LibrarySortMode.dateDesc:
+            sorted.sort((a, b) => b.latestModified.compareTo(a.latestModified));
+          case LibrarySortMode.dateAsc:
+            sorted.sort((a, b) => a.latestModified.compareTo(b.latestModified));
+          case LibrarySortMode.nameAsc:
+            sorted.sort(
+              (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+            );
+          case LibrarySortMode.nameDesc:
+            sorted.sort(
+              (a, b) => b.name.toLowerCase().compareTo(a.name.toLowerCase()),
+            );
+          case LibrarySortMode.sizeDesc:
+            sorted.sort((a, b) => b.totalBytes.compareTo(a.totalBytes));
+          case LibrarySortMode.sizeAsc:
+            sorted.sort((a, b) => a.totalBytes.compareTo(b.totalBytes));
+        }
+        for (final folder in sorted) {
+          if (lower.isNotEmpty &&
+              !folder.name.toLowerCase().contains(lower) &&
+              !folder.displayPath.toLowerCase().contains(lower) &&
+              !folder.videos.any((v) => v.name.toLowerCase().contains(lower))) {
+            continue;
+          }
+          rows.add((server: server, folder: folder));
+        }
+      } else {
+        if (lower.isNotEmpty &&
+            !server.name.toLowerCase().contains(lower) &&
+            !server.normalizedUrl.toLowerCase().contains(lower)) {
+          continue;
+        }
+        rows.add((server: server, folder: null));
+      }
+    }
+    return rows;
+  }
+
+  Map<String, String> _webDavHeadersFor(WebDavServer server) {
+    final password = _activeWebDavServer?.id == server.id
+        ? _activeWebDavPassword
+        : (_webDavPasswords[server.id] ?? '');
+    return WebDavService.buildAuthHeaders(
+      username: server.username,
+      password: password,
+    );
+  }
+
+  Future<void> _openWebDavServer(
+    WebDavServer server, {
+    String? initialDirUrl,
+  }) async {
+    final targetDir = initialDirUrl ?? server.directoryUrl;
+    setState(() {
+      _activeWebDavServer = server;
+      _activeWebDavPassword = _webDavPasswords[server.id] ?? '';
+      _webDavDirUrl = targetDir.endsWith('/') ? targetDir : '$targetDir/';
+      _webDavDirHistory.clear();
+      _webDavEntries = const [];
+      _webDavLoading = true;
+      _webDavError = null;
+    });
+    final password = await SecretStore.instance.readWebDavPassword(server.id);
+    if (!mounted || _activeWebDavServer?.id != server.id) return;
+    _activeWebDavPassword = password;
+    _webDavPasswords[server.id] = password;
+    await _loadWebDavDirectory(targetDir);
+  }
+
+  void _closeWebDavBrowser() {
+    ++_webDavLoadGen;
+    setState(() {
+      _activeWebDavServer = null;
+      _activeWebDavPassword = '';
+      _webDavDirUrl = '';
+      _webDavDirHistory.clear();
+      _webDavEntries = const [];
+      _webDavLoading = false;
+      _webDavError = null;
+    });
+  }
+
+  Future<void> _loadWebDavDirectory(String dirUrl) async {
+    final server = _activeWebDavServer;
+    if (server == null) return;
+    final normalized = dirUrl.endsWith('/') ? dirUrl : '$dirUrl/';
+    final gen = ++_webDavLoadGen;
+    setState(() {
+      _webDavDirUrl = normalized;
+      _webDavLoading = true;
+      _webDavError = null;
+    });
+    try {
+      final list = await WebDavService.listDirectory(
+        server,
+        directoryUrl: normalized,
+        password: _activeWebDavPassword,
+      );
+      if (!mounted || gen != _webDavLoadGen) return;
+      setState(() {
+        _webDavEntries = list;
+        _webDavLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || gen != _webDavLoadGen) return;
+      setState(() {
+        _webDavEntries = const [];
+        _webDavError = '$e';
+        _webDavLoading = false;
+      });
+    }
+  }
+
+  void _openWebDavSubfolder(WebDavEntry entry) {
+    _webDavDirHistory.add(_webDavDirUrl);
+    _loadWebDavDirectory(entry.url);
+  }
+
+  void _goUpWebDav() {
+    if (_webDavDirHistory.isNotEmpty) {
+      final prev = _webDavDirHistory.removeLast();
+      _loadWebDavDirectory(prev);
+    } else {
+      _closeWebDavBrowser();
+    }
+  }
+
+  bool _isWebDavVideo(WebDavEntry entry) {
+    if (entry.isDirectory) return false;
+    if (entry.contentType.toLowerCase().startsWith('video/')) return true;
+    final ext = entry.extension;
+    if (ext.isEmpty) return false;
+    return widget.settings.allExtensions.contains(ext);
+  }
+
+  List<WebDavEntry> _sortWebDavEntries(List<WebDavEntry> source) {
+    final sorted = List<WebDavEntry>.from(source);
+    switch (widget.settings.sortMode) {
+      case LibrarySortMode.dateDesc:
+        sorted.sort((a, b) => b.modifiedAt.compareTo(a.modifiedAt));
+      case LibrarySortMode.dateAsc:
+        sorted.sort((a, b) => a.modifiedAt.compareTo(b.modifiedAt));
+      case LibrarySortMode.nameAsc:
+        sorted.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      case LibrarySortMode.nameDesc:
+        sorted.sort((a, b) => b.name.toLowerCase().compareTo(a.name.toLowerCase()));
+      case LibrarySortMode.sizeDesc:
+        sorted.sort((a, b) => b.sizeBytes.compareTo(a.sizeBytes));
+      case LibrarySortMode.sizeAsc:
+        sorted.sort((a, b) => a.sizeBytes.compareTo(b.sizeBytes));
+    }
+    return sorted;
+  }
+
+  ({List<WebDavEntry> folders, List<WebDavEntry> videos}) _visibleWebDavEntries() {
+    final lower = _query.toLowerCase();
+    final activeDav = _activeWebDavServer;
+    final currentNorm = _normalizePath(_webDavDirUrl);
+    // Indexed video folders already appear flat in All Folders, so hide nested
+    // subfolders inside them and show only their videos (matching local folders).
+    final hideSubfolders = activeDav != null &&
+        activeDav.indexSubfolders &&
+        (_webDavIndexedFolders[activeDav.id]?.any(
+              (f) => _normalizePath(f.url) == currentNorm,
+            ) ??
+            false);
+    final folders = <WebDavEntry>[];
+    final videos = <WebDavEntry>[];
+    for (final entry in _webDavEntries) {
+      if (lower.isNotEmpty &&
+          !entry.name.toLowerCase().contains(lower) &&
+          !entry.extension.toLowerCase().contains(lower)) {
+        continue;
+      }
+      if (entry.isDirectory) {
+        if (!hideSubfolders) {
+          folders.add(entry);
+        }
+      } else if (_isWebDavVideo(entry)) {
+        videos.add(entry);
+      }
+    }
+    return (
+      folders: _sortWebDavEntries(folders),
+      videos: _sortWebDavEntries(videos),
+    );
+  }
+
+  String _currentWebDavFolderLabel(WebDavServer server) {
+    final baseUri = Uri.tryParse(server.directoryUrl);
+    final curUri = Uri.tryParse(_webDavDirUrl);
+    if (baseUri == null || curUri == null) return server.name;
+    final baseSegs = baseUri.pathSegments.where((s) => s.isNotEmpty).toList();
+    final curSegs = curUri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (curSegs.length <= baseSegs.length) return server.name;
+    try {
+      return Uri.decodeComponent(curSegs.last);
+    } catch (_) {
+      return curSegs.last;
+    }
+  }
+
+  void _playWebDavEntry(WebDavEntry entry) {
+    final server = _activeWebDavServer;
+    if (server == null) return;
+    final headers = WebDavService.buildAuthHeaders(
+      username: server.username,
+      password: _activeWebDavPassword,
+    );
+    final item = MediaItem.fromWebDav(
+      url: entry.url,
+      name: entry.name,
+      sizeBytes: entry.sizeBytes,
+      modifiedAt: entry.modifiedAt,
+      folderName: _currentWebDavFolderLabel(server),
+      httpHeaders: headers,
+      allowSelfSignedTls: server.allowSelfSigned,
+      webdavServerId: server.id,
+    );
+    _openPlayer(item);
+  }
+
+  Future<void> _showWebDavEntryMenu(WebDavEntry entry) async {
+    final action = await showSvMenuSheet<String>(
+      context: context,
+      title: entry.name,
+      subtitle: '${entry.formattedSize} - ${entry.formattedDate}',
+      builder: (sheetContext) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SvMenuItemTile(
+            icon: Icons.play_arrow_rounded,
+            title: 'Play Stream',
+            onTap: () => Navigator.of(sheetContext).pop('play'),
+          ),
+          SvMenuItemTile(
+            icon: Icons.copy_outlined,
+            title: 'Copy Stream URL',
+            onTap: () => Navigator.of(sheetContext).pop('copy'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'play') {
+      _playWebDavEntry(entry);
+    } else if (action == 'copy') {
+      await Clipboard.setData(ClipboardData(text: entry.url));
+      if (!mounted) return;
+      FloatingPill.show(context, 'Copied stream URL');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
@@ -909,27 +1493,53 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     final sortMode = widget.settings.sortMode;
     final folderGroups =
         isFolderMode ? _visibleFolders() : const <_MediaFolderGroup>[];
+    final webDavRows = _visibleWebDavEntriesAtRoot();
     final files = isFolderMode && _browsePath == null
         ? const <MediaItem>[]
         : _visibleFiles();
 
-    final sdVolumes = _volumes.where((v) => v.isRemovable).toList();
-    final sdSummary = sdVolumes.isEmpty
-        ? ''
-        : ' (Internal + ${sdVolumes.length} SD${sdVolumes.any((v) => !v.canList) ? ', MediaStore' : ''})';
+    final activeDavServer = _activeWebDavServer;
+    final davVisible = activeDavServer != null
+        ? _visibleWebDavEntries()
+        : (folders: const <WebDavEntry>[], videos: const <WebDavEntry>[]);
 
-    final statusSummary = isFolderMode
-        ? (_browsePath == null
-            ? '${folderGroups.length} folders, ${_items.length} files$sdSummary'
-            : (folderGroups.isEmpty
-                ? '${files.length} files'
-                : '${folderGroups.length} folders, ${files.length} files'))
-        : '${files.length} files$sdSummary';
+    final indexedDavFileCount = isFolderMode && _browsePath == null
+        ? webDavRows
+            .where((row) => row.folder != null)
+            .fold<int>(0, (sum, row) => sum + row.folder!.videos.length)
+        : 0;
+    final totalRootFolders = folderGroups.length + webDavRows.length;
+    final totalRootFiles = _items.length + indexedDavFileCount;
+    final statusSummary = activeDavServer != null
+        ? (_webDavLoading
+            ? 'Loading...'
+            : (davVisible.folders.isEmpty
+                ? '${davVisible.videos.length} files'
+                : '${davVisible.folders.length} folders, ${davVisible.videos.length} files'))
+        : (isFolderMode
+            ? (_browsePath == null
+                ? '$totalRootFolders folders, $totalRootFiles files'
+                : (folderGroups.isEmpty
+                    ? '${files.length} files'
+                    : '${folderGroups.length} folders, ${files.length} files'))
+            : '${files.length} files');
 
     final hasActivePlayer = _activeMediaItem != null;
+    final isFullscreenActive = _isPlayerFullscreen && hasActivePlayer;
     final canSystemPop = !hasActivePlayer &&
         !_searchActive &&
+        activeDavServer == null &&
         (!isFolderMode || _browsePath == null);
+
+    bool hasPrev = false;
+    bool hasNext = false;
+    if (hasActivePlayer) {
+      final playlist = _activePlaylist();
+      final currentIdx =
+          playlist.indexWhere((e) => e.path == _activeMediaItem!.path);
+      hasPrev = currentIdx > 0;
+      hasNext = currentIdx >= 0 && currentIdx < playlist.length - 1;
+    }
 
     Widget? activePlayerWidget;
     if (hasActivePlayer) {
@@ -941,6 +1551,9 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         inlineMode: true,
         onToggleFullscreen: _togglePlayerFullscreen,
         onClose: _closeInlinePlayer,
+        onPrevious: hasPrev ? () => _playAdjacent(-1) : null,
+        onNext: hasNext ? () => _playAdjacent(1) : null,
+        onCompleted: hasNext ? () => _playAdjacent(1) : null,
         onAspectRatioChanged: (ratio) {
           if (!mounted || !ratio.isFinite || ratio <= 0) return;
           final clamped = ratio.clamp(0.75, 2.5);
@@ -951,33 +1564,21 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       );
     }
 
-    final screenSize = MediaQuery.sizeOf(context);
+    final mediaQuery = MediaQuery.of(context);
+    final screenSize = mediaQuery.size;
+    final topInset = mediaQuery.padding.top;
     final maxInlineHeight =
         screenSize.height > 0 ? screenSize.height * 0.45 : 0.0;
     final minInlineHeight =
         maxInlineHeight < 180.0 ? maxInlineHeight : 180.0;
     final inlineHeight = (screenSize.width / _playerAspectRatio)
         .clamp(minInlineHeight, maxInlineHeight);
+    final isIndexing = _webDavIndexingIds.isNotEmpty;
 
-    return PopScope(
-      canPop: canSystemPop,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_isPlayerFullscreen) {
-          _togglePlayerFullscreen();
-        } else if (hasActivePlayer) {
-          _closeInlinePlayer();
-        } else if (_searchActive) {
-          _closeSearch();
-        } else if (isFolderMode && _browsePath != null) {
-          _goUpFolder();
-        }
-      },
-      child: Scaffold(
-      backgroundColor: _isPlayerFullscreen ? Colors.black : null,
-      appBar: _isPlayerFullscreen
-          ? null
-          : AppBar(
+    final libraryAppBar = SizedBox(
+      height: kToolbarHeight,
+      child: AppBar(
+        primary: false,
         automaticallyImplyLeading: false,
         leading: _searchActive
             ? IconButton(
@@ -1000,7 +1601,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                 onChanged: (value) => setState(() => _query = value.trim()),
               )
             : const Text(
-                'SVPlayer Library',
+                'SVPlayer',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -1028,9 +1629,22 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                   icon: Icon(isGrid ? Icons.grid_view : Icons.view_list),
                 ),
                 IconButton(
-                  tooltip: 'Rescan',
-                  onPressed: _loading ? null : _scan,
-                  icon: const Icon(Icons.refresh),
+                  tooltip: activeDavServer != null ? 'Refresh' : 'Rescan',
+                  onPressed: activeDavServer != null
+                      ? (_webDavLoading
+                          ? null
+                          : () => _loadWebDavDirectory(_webDavDirUrl))
+                      : (_loading ? null : _scan),
+                  icon: isIndexing
+                      ? SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: colorScheme.primary,
+                          ),
+                        )
+                      : const Icon(Icons.refresh),
                 ),
                 IconButton(
                   tooltip: 'Settings',
@@ -1039,99 +1653,527 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                 ),
               ],
       ),
-      body: _isPlayerFullscreen && activePlayerWidget != null
-          ? activePlayerWidget
-          : Column(
-              children: [
-                if (activePlayerWidget != null)
-                  SizedBox(
-                    width: double.infinity,
-                    height: inlineHeight,
-                    child: activePlayerWidget,
-                  ),
-                if (Platform.isAndroid &&
-                    (!_permissionGranted || !_allFilesGranted))
-            MaterialBanner(
-              content: Text(
-                !_permissionGranted
-                    ? 'Storage permission is required to scan local videos.'
-                    : 'Grant All Files Access to scan custom extensions and SD cards.',
+    );
+
+    final showPermissionStrip = Platform.isAndroid &&
+        !_permissionBannerDismissed &&
+        (!_permissionGranted || !_allFilesGranted);
+
+    return PopScope(
+      canPop: canSystemPop,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_isPlayerFullscreen) {
+          _togglePlayerFullscreen();
+        } else if (hasActivePlayer) {
+          _closeInlinePlayer();
+        } else if (_searchActive) {
+          _closeSearch();
+        } else if (activeDavServer != null) {
+          _goUpWebDav();
+        } else if (isFolderMode && _browsePath != null) {
+          _goUpFolder();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: isFullscreenActive ? Colors.black : null,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Layer 0: Keep app bar and library mounted inside Offstage so
+            // inline <-> fullscreen never reparents SvPlayerView.
+            Offstage(
+              offstage: isFullscreenActive,
+              child: SafeArea(
+                bottom: false,
+                child: Column(
+                  children: [
+                    libraryAppBar,
+                    if (hasActivePlayer) SizedBox(height: inlineHeight),
+                    if (showPermissionStrip)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+                        color: colorScheme.primaryContainer.withValues(alpha: 0.45),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.folder_outlined,
+                              size: 16,
+                              color: colorScheme.primary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                !_permissionGranted
+                                    ? 'Grant storage permission to scan videos.'
+                                    : 'Enable All Files Access for SD cards & custom extensions.',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              onPressed: () async {
+                                if (!_permissionGranted) {
+                                  await _checkAndRequestPermissions(
+                                    requestIfNeeded: true,
+                                  );
+                                  await _scan();
+                                } else {
+                                  await _requestAllFilesPermission();
+                                }
+                              },
+                              child: Text(
+                                !_permissionGranted ? 'Grant' : 'Allow',
+                              ),
+                            ),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              iconSize: 16,
+                              tooltip: 'Dismiss',
+                              onPressed: () => setState(
+                                () => _permissionBannerDismissed = true,
+                              ),
+                              icon: const Icon(Icons.close),
+                            ),
+                          ],
+                        ),
+                      ),
+                    _buildBreadcrumbBar(colorScheme),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                      color: colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.25),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              isIndexing
+                                  ? '$statusSummary - ${sortMode.label} - Indexing...'
+                                  : '$statusSummary - ${sortMode.label}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    Expanded(
+                      child: activeDavServer != null
+                          ? _buildWebDavBody(
+                              server: activeDavServer,
+                              folders: davVisible.folders,
+                              videos: davVisible.videos,
+                              customSet: customSet,
+                              isGrid: isGrid,
+                            )
+                          : _buildBody(
+                              folderGroups: folderGroups,
+                              webDavRows: webDavRows,
+                              files: files,
+                              customSet: customSet,
+                              isGrid: isGrid,
+                            ),
+                    ),
+                  ],
+                ),
               ),
-              leading: const Icon(Icons.folder_outlined),
-              actions: [
-                if (!_permissionGranted)
-                  TextButton(
-                    onPressed: () async {
-                      await _checkAndRequestPermissions(requestIfNeeded: true);
-                      await _scan();
-                    },
-                    child: const Text('Grant Video Access'),
+            ),
+            // Layer 1: Fixed slot for SvPlayerView (updates geometry in-place).
+            if (activePlayerWidget != null)
+              Positioned(
+                top: isFullscreenActive ? 0 : topInset + kToolbarHeight,
+                left: 0,
+                right: 0,
+                height: isFullscreenActive ? null : inlineHeight,
+                bottom: isFullscreenActive ? 0 : null,
+                child: activePlayerWidget,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWebDavBody({
+    required WebDavServer server,
+    required List<WebDavEntry> folders,
+    required List<WebDavEntry> videos,
+    required Set<String> customSet,
+    required bool isGrid,
+  }) {
+    if (_webDavLoading) {
+      return const Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 12),
+            Text('Loading remote folder...'),
+          ],
+        ),
+      );
+    }
+
+    if (_webDavError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.cloud_off_outlined, size: 42),
+              const SizedBox(height: 12),
+              Text(_webDavError!, textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                children: [
+                  OutlinedButton(
+                    onPressed: _goUpWebDav,
+                    child: const Text('Back'),
                   ),
-                if (!_allFilesGranted)
-                  TextButton(
-                    onPressed: _requestAllFilesPermission,
-                    child: const Text('All Files Access'),
+                  FilledButton(
+                    onPressed: () => _loadWebDavDirectory(_webDavDirUrl),
+                    child: const Text('Retry'),
                   ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (folders.isEmpty && videos.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.folder_open_outlined, size: 52),
+              const SizedBox(height: 12),
+              Text(
+                _query.isNotEmpty
+                    ? 'No remote items matching "$_query"'
+                    : 'No folders or videos in this directory',
+                style: Theme.of(context).textTheme.titleMedium,
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => _loadWebDavDirectory(_webDavDirUrl),
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () => _loadWebDavDirectory(_webDavDirUrl),
+      child: isGrid
+          ? _buildWebDavGridView(server, folders, videos, customSet)
+          : _buildWebDavListView(server, folders, videos, customSet),
+    );
+  }
+
+  Widget _buildWebDavListView(
+    WebDavServer server,
+    List<WebDavEntry> folders,
+    List<WebDavEntry> videos,
+    Set<String> customSet,
+  ) {
+    final headers = _webDavHeadersFor(server);
+    final total = folders.length + videos.length;
+    final colorScheme = Theme.of(context).colorScheme;
+    return ListView.separated(
+      itemCount: total,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, index) {
+        if (index < folders.length) {
+          final entry = folders[index];
+          return ListTile(
+            key: ValueKey('dav-dir:${entry.url}'),
+            leading: Container(
+              width: 88,
+              height: 50,
+              decoration: BoxDecoration(
+                color: colorScheme.primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Center(
+                    child: Icon(
+                      Icons.folder_outlined,
+                      color: colorScheme.primary,
+                      size: 28,
+                    ),
+                  ),
+                  const _SourceCornerBadge(type: _SourceBadgeType.webDav),
+                ],
+              ),
+            ),
+            title: Text(
+              entry.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              entry.formattedDate,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openWebDavSubfolder(entry),
+          );
+        }
+
+        final entry = videos[index - folders.length];
+        final isCustomExt = customSet.contains(entry.extension);
+        final isPlaying = _activeMediaItem?.path == entry.url;
+        return ListTile(
+          key: ValueKey('dav-file:${entry.url}'),
+          selected: isPlaying,
+          selectedTileColor: colorScheme.primary.withValues(alpha: 0.12),
+          leading: SizedBox(
+            width: 88,
+            height: 50,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                VideoThumbnailView(
+                  videoPath: entry.url,
+                  extensionLabel: entry.extension,
+                  isCustomExtension: isCustomExt,
+                  borderRadius: 6,
+                  isRemote: true,
+                  cacheKey: ThumbnailService.remoteCacheKey(
+                    url: entry.url,
+                    sizeBytes: entry.sizeBytes,
+                    modifiedAt: entry.modifiedAt,
+                  ),
+                  httpHeaders: headers,
+                  allowRemoteFetch: server.fetchRemoteThumbnails,
+                  progress: widget.settings.getPlaybackProgress(entry.url),
+                ),
+                const _SourceCornerBadge(type: _SourceBadgeType.webDav),
               ],
             ),
-          _buildBreadcrumbBar(colorScheme),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-            color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.25),
-            child: Row(
+          ),
+          title: Text(
+            entry.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: isPlaying
+                ? TextStyle(
+                    color: colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  )
+                : null,
+          ),
+          subtitle: Text(
+            '${entry.formattedSize} - ${entry.formattedDate}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: Icon(
+            isPlaying ? Icons.equalizer : Icons.play_circle_outline,
+            color: isPlaying ? colorScheme.primary : null,
+          ),
+          onTap: () => _playWebDavEntry(entry),
+          onLongPress: () => _showWebDavEntryMenu(entry),
+        );
+      },
+    );
+  }
+
+  Widget _buildWebDavGridView(
+    WebDavServer server,
+    List<WebDavEntry> folders,
+    List<WebDavEntry> videos,
+    Set<String> customSet,
+  ) {
+    final headers = _webDavHeadersFor(server);
+    final total = folders.length + videos.length;
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 220,
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
+        childAspectRatio: 1.16,
+      ),
+      itemCount: total,
+      itemBuilder: (context, index) {
+        final colorScheme = Theme.of(context).colorScheme;
+        if (index < folders.length) {
+          final entry = folders[index];
+          return InkWell(
+            key: ValueKey('dav-dir-grid:${entry.url}'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => _openWebDavSubfolder(entry),
+            child: Card(
+              margin: EdgeInsets.zero,
+              clipBehavior: Clip.antiAlias,
+              elevation: 0,
+              color: colorScheme.primary.withValues(alpha: 0.08),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Center(
+                          child: Icon(
+                            Icons.folder_outlined,
+                            color: colorScheme.primary,
+                            size: 44,
+                          ),
+                        ),
+                        const _SourceCornerBadge(type: _SourceBadgeType.webDav),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          entry.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          entry.formattedDate,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        final entry = videos[index - folders.length];
+        final isCustomExt = customSet.contains(entry.extension);
+        final isPlaying = _activeMediaItem?.path == entry.url;
+        return InkWell(
+          key: ValueKey('dav-file-grid:${entry.url}'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => _playWebDavEntry(entry),
+          onLongPress: () => _showWebDavEntryMenu(entry),
+          child: Card(
+            margin: EdgeInsets.zero,
+            clipBehavior: Clip.antiAlias,
+            elevation: 0,
+            shape: isPlaying
+                ? RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: BorderSide(color: colorScheme.primary, width: 2),
+                  )
+                : null,
+            color: isPlaying
+                ? colorScheme.primary.withValues(alpha: 0.12)
+                : colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(
-                  child: Text(
-                    '$statusSummary - ${sortMode.label}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      VideoThumbnailView(
+                        videoPath: entry.url,
+                        extensionLabel: entry.extension,
+                        isCustomExtension: isCustomExt,
+                        borderRadius: 0,
+                        isRemote: true,
+                        cacheKey: ThumbnailService.remoteCacheKey(
+                          url: entry.url,
+                          sizeBytes: entry.sizeBytes,
+                          modifiedAt: entry.modifiedAt,
                         ),
+                        httpHeaders: headers,
+                        allowRemoteFetch: server.fetchRemoteThumbnails,
+                        progress: widget.settings.getPlaybackProgress(entry.url),
+                      ),
+                      const _SourceCornerBadge(type: _SourceBadgeType.webDav),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                InkWell(
-                  borderRadius: BorderRadius.circular(999),
-                  onTap: _openSettings,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      customSet.isEmpty
-                          ? 'Default (${AppSettings.defaultExtensions.length})'
-                          : '+${customSet.length} custom ext',
-                      style: Theme.of(context).textTheme.labelSmall,
-                    ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        entry.formattedSize,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
           ),
-          const Divider(height: 1),
-          Expanded(
-            child: _buildBody(
-              folderGroups: folderGroups,
-              files: files,
-              customSet: customSet,
-              isGrid: isGrid,
-            ),
-          ),
-        ],
-      ),
-      ),
+        );
+      },
     );
   }
 
   Widget _buildBody({
     required List<_MediaFolderGroup> folderGroups,
+    required List<({WebDavServer server, WebDavIndexedFolder? folder})>
+        webDavRows,
     required List<MediaItem> files,
     required Set<String> customSet,
     required bool isGrid,
@@ -1170,7 +2212,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       );
     }
 
-    if (folderGroups.isEmpty && files.isEmpty) {
+    if (folderGroups.isEmpty && webDavRows.isEmpty && files.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -1220,34 +2262,130 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     return RefreshIndicator(
       onRefresh: _scan,
       child: isGrid
-          ? _buildCombinedGridView(folderGroups, files, customSet)
-          : _buildCombinedListView(folderGroups, files, customSet),
+          ? _buildCombinedGridView(folderGroups, webDavRows, files, customSet)
+          : _buildCombinedListView(folderGroups, webDavRows, files, customSet),
     );
   }
 
   Widget _buildCombinedListView(
     List<_MediaFolderGroup> groups,
+    List<({WebDavServer server, WebDavIndexedFolder? folder})> webDavRows,
     List<MediaItem> files,
     Set<String> customSet,
   ) {
-    final total = groups.length + files.length;
+    final total = webDavRows.length + groups.length + files.length;
     final colorScheme = Theme.of(context).colorScheme;
     return ListView.separated(
       itemCount: total,
       separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, index) {
-        if (index < groups.length) {
-          final group = groups[index];
+        if (index < webDavRows.length) {
+          final row = webDavRows[index];
+          final server = row.server;
+          final folder = row.folder;
+          if (folder != null) {
+            final preview = folder.videos.first;
+            return ListTile(
+              key: ValueKey('webdav-indexed-folder:${folder.url}'),
+              leading: SizedBox(
+                width: 88,
+                height: 50,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    VideoThumbnailView(
+                      videoPath: preview.url,
+                      extensionLabel: '${folder.videos.length}',
+                      isCustomExtension: false,
+                      borderRadius: 6,
+                      isRemote: true,
+                      cacheKey: ThumbnailService.remoteCacheKey(
+                        url: preview.url,
+                        sizeBytes: preview.sizeBytes,
+                        modifiedAt: preview.modifiedAt,
+                      ),
+                      httpHeaders: _webDavHeadersFor(server),
+                      allowRemoteFetch: server.fetchRemoteThumbnails,
+                    ),
+                    const _SourceCornerBadge(type: _SourceBadgeType.webDav),
+                  ],
+                ),
+              ),
+              title: Text(
+                folder.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                '${folder.videos.length} videos - ${folder.formattedTotalSize}\n${folder.displayPath}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              isThreeLine: true,
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _openWebDavServer(server, initialDirUrl: folder.url),
+            );
+          }
+          return ListTile(
+            key: ValueKey('webdav-folder:${server.id}'),
+            leading: Container(
+              width: 88,
+              height: 50,
+              decoration: BoxDecoration(
+                color: colorScheme.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Center(
+                    child: Icon(
+                      Icons.folder_outlined,
+                      color: colorScheme.primary,
+                      size: 26,
+                    ),
+                  ),
+                  const _SourceCornerBadge(type: _SourceBadgeType.webDav),
+                ],
+              ),
+            ),
+            title: Text(
+              server.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              server.hasUsername
+                  ? '${server.username} @ ${server.normalizedUrl}'
+                  : server.normalizedUrl,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            isThreeLine: true,
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openWebDavServer(server),
+          );
+        }
+
+        final localIndex = index - webDavRows.length;
+        if (localIndex < groups.length) {
+          final group = groups[localIndex];
           return ListTile(
             key: ValueKey('folder:${group.path}'),
             leading: SizedBox(
               width: 88,
               height: 50,
-              child: VideoThumbnailView(
-                videoPath: group.preview.path,
-                extensionLabel: '${group.items.length}',
-                isCustomExtension: false,
-                borderRadius: 6,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  VideoThumbnailView(
+                    videoPath: group.preview.path,
+                    extensionLabel: '${group.items.length}',
+                    isCustomExtension: false,
+                    borderRadius: 6,
+                  ),
+                  _SourceCornerBadge(type: _sourceBadgeForPath(group.path)),
+                ],
               ),
             ),
             title: Text(
@@ -1266,7 +2404,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
           );
         }
 
-        final item = files[index - groups.length];
+        final item = files[localIndex - groups.length];
         final isCustomExt = customSet.contains(item.extension);
         final isPlaying = _activeMediaItem?.path == item.path;
         return ListTile(
@@ -1276,11 +2414,33 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
           leading: SizedBox(
             width: 88,
             height: 50,
-            child: VideoThumbnailView(
-              videoPath: item.path,
-              extensionLabel: item.extension,
-              isCustomExtension: isCustomExt,
-              borderRadius: 6,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                VideoThumbnailView(
+                  videoPath: item.path,
+                  extensionLabel: item.extension,
+                  isCustomExtension: isCustomExt,
+                  borderRadius: 6,
+                  isRemote: item.isRemote,
+                  cacheKey: item.isRemote
+                      ? ThumbnailService.remoteCacheKey(
+                          url: item.path,
+                          sizeBytes: item.sizeBytes,
+                          modifiedAt: item.modifiedAt,
+                        )
+                      : null,
+                  httpHeaders: item.isRemote ? item.httpHeaders : null,
+                  allowRemoteFetch:
+                      item.isRemote && _allowRemoteThumbnailsFor(item),
+                  progress: widget.settings.getPlaybackProgress(item.path),
+                ),
+                _SourceCornerBadge(
+                  type: item.isRemote
+                      ? _SourceBadgeType.webDav
+                      : _sourceBadgeForPath(item.path),
+                ),
+              ],
             ),
           ),
           title: Text(
@@ -1304,7 +2464,9 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
             color: isPlaying ? colorScheme.primary : null,
           ),
           onTap: () => _openPlayer(item),
-          onLongPress: () => _showMediaContextMenu(item),
+          onLongPress: () => item.isRemote
+              ? _showRemoteMediaContextMenu(item)
+              : _showMediaContextMenu(item),
         );
       },
     );
@@ -1312,23 +2474,161 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
 
   Widget _buildCombinedGridView(
     List<_MediaFolderGroup> groups,
+    List<({WebDavServer server, WebDavIndexedFolder? folder})> webDavRows,
     List<MediaItem> files,
     Set<String> customSet,
   ) {
-    final total = groups.length + files.length;
+    final total = webDavRows.length + groups.length + files.length;
     return GridView.builder(
       padding: const EdgeInsets.all(12),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 220,
         mainAxisSpacing: 12,
         crossAxisSpacing: 12,
-        childAspectRatio: 1.06,
+        childAspectRatio: 1.16,
       ),
       itemCount: total,
       itemBuilder: (context, index) {
         final colorScheme = Theme.of(context).colorScheme;
-        if (index < groups.length) {
-          final group = groups[index];
+        if (index < webDavRows.length) {
+          final row = webDavRows[index];
+          final server = row.server;
+          final folder = row.folder;
+          if (folder != null) {
+            final preview = folder.videos.first;
+            return InkWell(
+              key: ValueKey('webdav-indexed-grid:${folder.url}'),
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => _openWebDavServer(server, initialDirUrl: folder.url),
+              child: Card(
+                margin: EdgeInsets.zero,
+                clipBehavior: Clip.antiAlias,
+                elevation: 0,
+                color: colorScheme.primary.withValues(alpha: 0.08),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          VideoThumbnailView(
+                            videoPath: preview.url,
+                            extensionLabel: '${folder.videos.length} vids',
+                            isCustomExtension: false,
+                            borderRadius: 0,
+                            isRemote: true,
+                            cacheKey: ThumbnailService.remoteCacheKey(
+                              url: preview.url,
+                              sizeBytes: preview.sizeBytes,
+                              modifiedAt: preview.modifiedAt,
+                            ),
+                            httpHeaders: _webDavHeadersFor(server),
+                            allowRemoteFetch: server.fetchRemoteThumbnails,
+                          ),
+                          const _SourceCornerBadge(
+                            type: _SourceBadgeType.webDav,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            folder.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${folder.videos.length} videos - ${folder.formattedTotalSize}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+          return InkWell(
+            key: ValueKey('webdav-grid:${server.id}'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => _openWebDavServer(server),
+            child: Card(
+              margin: EdgeInsets.zero,
+              clipBehavior: Clip.antiAlias,
+              elevation: 0,
+              color: colorScheme.primary.withValues(alpha: 0.1),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Center(
+                          child: Icon(
+                            Icons.folder_outlined,
+                            color: colorScheme.primary,
+                            size: 40,
+                          ),
+                        ),
+                        const _SourceCornerBadge(
+                          type: _SourceBadgeType.webDav,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          server.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          server.normalizedUrl,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        final localIndex = index - webDavRows.length;
+        if (localIndex < groups.length) {
+          final group = groups[localIndex];
           return InkWell(
             borderRadius: BorderRadius.circular(10),
             onTap: () => _openFolder(group.path),
@@ -1350,14 +2650,8 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                           isCustomExtension: false,
                           borderRadius: 0,
                         ),
-                        const Positioned(
-                          right: 6,
-                          top: 6,
-                          child: Icon(
-                            Icons.folder,
-                            color: Colors.white70,
-                            size: 20,
-                          ),
+                        _SourceCornerBadge(
+                          type: _sourceBadgeForPath(group.path),
                         ),
                       ],
                     ),
@@ -1395,13 +2689,15 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
           );
         }
 
-        final item = files[index - groups.length];
+        final item = files[localIndex - groups.length];
         final isCustomExt = customSet.contains(item.extension);
         final isPlaying = _activeMediaItem?.path == item.path;
         return InkWell(
           borderRadius: BorderRadius.circular(10),
           onTap: () => _openPlayer(item),
-          onLongPress: () => _showMediaContextMenu(item),
+          onLongPress: () => item.isRemote
+              ? _showRemoteMediaContextMenu(item)
+              : _showMediaContextMenu(item),
           child: Card(
             margin: EdgeInsets.zero,
             clipBehavior: Clip.antiAlias,
@@ -1419,11 +2715,34 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(
-                  child: VideoThumbnailView(
-                    videoPath: item.path,
-                    extensionLabel: item.extension,
-                    isCustomExtension: isCustomExt,
-                    borderRadius: 0,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      VideoThumbnailView(
+                        videoPath: item.path,
+                        extensionLabel: item.extension,
+                        isCustomExtension: isCustomExt,
+                        borderRadius: 0,
+                        isRemote: item.isRemote,
+                        cacheKey: item.isRemote
+                            ? ThumbnailService.remoteCacheKey(
+                                url: item.path,
+                                sizeBytes: item.sizeBytes,
+                                modifiedAt: item.modifiedAt,
+                              )
+                            : null,
+                        httpHeaders: item.isRemote ? item.httpHeaders : null,
+                        allowRemoteFetch:
+                            item.isRemote && _allowRemoteThumbnailsFor(item),
+                        progress:
+                            widget.settings.getPlaybackProgress(item.path),
+                      ),
+                      _SourceCornerBadge(
+                        type: item.isRemote
+                            ? _SourceBadgeType.webDav
+                            : _sourceBadgeForPath(item.path),
+                      ),
+                    ],
                   ),
                 ),
                 Padding(
@@ -1458,6 +2777,38 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
           ),
         );
       },
+    );
+  }
+}
+
+enum _SourceBadgeType { none, sdCard, webDav }
+
+class _SourceCornerBadge extends StatelessWidget {
+  const _SourceCornerBadge({required this.type});
+
+  final _SourceBadgeType type;
+
+  @override
+  Widget build(BuildContext context) {
+    if (type == _SourceBadgeType.none) return const SizedBox.shrink();
+    final isWebDav = type == _SourceBadgeType.webDav;
+    return Positioned(
+      right: 4,
+      top: 4,
+      child: Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: isWebDav
+              ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.9)
+              : Colors.black54,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Icon(
+          isWebDav ? Icons.cloud_outlined : Icons.sd_card_outlined,
+          size: 12,
+          color: Colors.white,
+        ),
+      ),
     );
   }
 }

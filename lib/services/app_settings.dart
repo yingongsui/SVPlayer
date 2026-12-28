@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/hwdec_mode.dart';
 import '../models/js_script.dart';
+import '../models/webdav_server.dart';
 import '../scripts/demo_overlay_script.dart';
 import 'script_io_service.dart';
 
@@ -34,6 +35,7 @@ class AppSettings extends ChangeNotifier {
   AppSettings._(this._prefs);
 
   static const _keyCustomExtensions = 'custom_extensions';
+  static const _keyDisabledDefaultExtensions = 'disabled_default_extensions';
   static const _keyHwdecMode = 'hwdec_mode';
   static const _keyJsOverlayEnabled = 'js_overlay_enabled';
   static const _keyGridView = 'media_library_grid_view';
@@ -44,7 +46,9 @@ class AppSettings extends ChangeNotifier {
   static const _keyInstalledScripts = 'installed_js_scripts_json';
   static const _keyDefaultScriptsSeeded = 'default_js_scripts_seeded_v1';
   static const _keyPlaybackPositions = 'playback_positions_json';
+  static const _keyPlaybackDurations = 'playback_durations_json';
   static const _keyScriptStorage = 'js_script_storage_json';
+  static const _keyWebDavServers = 'webdav_servers_json';
 
   static const int _maxSavedPositions = 200;
 
@@ -71,15 +75,18 @@ class AppSettings extends ChangeNotifier {
 
   final SharedPreferences _prefs;
   final List<String> _customExtensions = [];
+  final Set<String> _disabledDefaultExtensions = {};
   final List<JsScript> _installedScripts = [];
   final Set<String> _disabledScriptIds = {};
   final Map<String, int> _playbackPositionsMs = {};
+  final Map<String, int> _playbackDurationsMs = {};
   final Map<String, dynamic> _scriptStorage = {};
+  final List<WebDavServer> _webDavServers = [];
   Timer? _scriptStorageFlushTimer;
   HwdecMode _hwdecMode = HwdecMode.autoSafe;
   bool _jsOverlayEnabled = true;
-  bool _isGridView = false;
-  bool _isFolderView = false;
+  bool _isGridView = true;
+  bool _isFolderView = true;
   LibrarySortMode _sortMode = LibrarySortMode.dateDesc;
 
   static Future<AppSettings> load() async {
@@ -111,6 +118,16 @@ class AppSettings extends ChangeNotifier {
     _customExtensions
       ..clear()
       ..addAll(savedCustom.map(normalizeExtension).where((e) => e.isNotEmpty));
+
+    final savedDisabledDefaults =
+        _prefs.getStringList(_keyDisabledDefaultExtensions) ?? const [];
+    _disabledDefaultExtensions
+      ..clear()
+      ..addAll(
+        savedDisabledDefaults
+            .map(normalizeExtension)
+            .where((e) => defaultExtensions.contains(e)),
+      );
 
     final savedDisabled =
         _prefs.getStringList(_keyDisabledScriptIds) ?? const [];
@@ -151,6 +168,21 @@ class AppSettings extends ChangeNotifier {
       }
     }
 
+    _playbackDurationsMs.clear();
+    final durRaw = _prefs.getString(_keyPlaybackDurations);
+    if (durRaw != null && durRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(durRaw) as Map<String, dynamic>;
+        decoded.forEach((key, value) {
+          if (value is num && value > 0) {
+            _playbackDurationsMs[key] = value.toInt();
+          }
+        });
+      } catch (_) {
+        // Ignore corrupted saved durations map.
+      }
+    }
+
     _scriptStorage.clear();
     final storeRaw = _prefs.getString(_keyScriptStorage);
     if (storeRaw != null && storeRaw.isNotEmpty) {
@@ -162,10 +194,28 @@ class AppSettings extends ChangeNotifier {
       }
     }
 
+    _webDavServers.clear();
+    final webDavRaw = _prefs.getString(_keyWebDavServers);
+    if (webDavRaw != null && webDavRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(webDavRaw) as List<dynamic>;
+        for (final entry in decoded) {
+          if (entry is Map<String, dynamic>) {
+            _webDavServers.add(WebDavServer.fromJson(entry));
+          } else if (entry is Map) {
+            _webDavServers
+                .add(WebDavServer.fromJson(Map<String, dynamic>.from(entry)));
+          }
+        }
+      } catch (_) {
+        // Ignore corrupted WebDAV server list.
+      }
+    }
+
     _hwdecMode = HwdecMode.fromMpvValue(_prefs.getString(_keyHwdecMode));
     _jsOverlayEnabled = _prefs.getBool(_keyJsOverlayEnabled) ?? true;
-    _isGridView = _prefs.getBool(_keyGridView) ?? false;
-    _isFolderView = _prefs.getBool(_keyFolderView) ?? false;
+    _isGridView = _prefs.getBool(_keyGridView) ?? true;
+    _isFolderView = _prefs.getBool(_keyFolderView) ?? true;
     _sortMode = LibrarySortMode.fromKey(_prefs.getString(_keySortMode));
   }
 
@@ -212,8 +262,15 @@ class AppSettings extends ChangeNotifier {
 
   List<String> get customExtensions => List.unmodifiable(_customExtensions);
 
+  Set<String> get disabledDefaultExtensions =>
+      Set.unmodifiable(_disabledDefaultExtensions);
+
+  List<String> get activeDefaultExtensions => defaultExtensions
+      .where((e) => !_disabledDefaultExtensions.contains(e))
+      .toList(growable: false);
+
   Set<String> get allExtensions => {
-        ...defaultExtensions,
+        ...activeDefaultExtensions,
         ..._customExtensions,
       };
 
@@ -362,6 +419,21 @@ class AppSettings extends ChangeNotifier {
     return Duration(milliseconds: ms);
   }
 
+  /// Returns saved watch progress in `0.0..1.0`, or `null` if unknown.
+  double? getPlaybackProgress(String mediaPath) {
+    final pos = _playbackPositionsMs[mediaPath];
+    final dur = _playbackDurationsMs[mediaPath];
+    if (pos == null || dur == null || pos <= 0 || dur <= 0) return null;
+    return (pos / dur).clamp(0.0, 1.0);
+  }
+
+  Future<void> _savePlaybackMaps() async {
+    await Future.wait([
+      _prefs.setString(_keyPlaybackPositions, jsonEncode(_playbackPositionsMs)),
+      _prefs.setString(_keyPlaybackDurations, jsonEncode(_playbackDurationsMs)),
+    ]);
+  }
+
   Future<void> savePlaybackPosition({
     required String mediaPath,
     required Duration position,
@@ -375,44 +447,53 @@ class AppSettings extends ChangeNotifier {
         remainingMs < 5000 || (position.inMilliseconds / duration.inMilliseconds) >= 0.98;
 
     if (nearStart || nearEnd) {
-      final removed = _playbackPositionsMs.remove(mediaPath) != null;
-      if (removed) {
-        await _prefs.setString(
-          _keyPlaybackPositions,
-          jsonEncode(_playbackPositionsMs),
-        );
+      final removedPos = _playbackPositionsMs.remove(mediaPath) != null;
+      final removedDur = _playbackDurationsMs.remove(mediaPath) != null;
+      if (removedPos || removedDur) {
+        await _savePlaybackMaps();
       }
       return;
     }
 
     _playbackPositionsMs.remove(mediaPath);
     _playbackPositionsMs[mediaPath] = position.inMilliseconds;
+    _playbackDurationsMs.remove(mediaPath);
+    _playbackDurationsMs[mediaPath] = duration.inMilliseconds;
     while (_playbackPositionsMs.length > _maxSavedPositions) {
-      _playbackPositionsMs.remove(_playbackPositionsMs.keys.first);
+      final oldest = _playbackPositionsMs.keys.first;
+      _playbackPositionsMs.remove(oldest);
+      _playbackDurationsMs.remove(oldest);
     }
-    await _prefs.setString(
-      _keyPlaybackPositions,
-      jsonEncode(_playbackPositionsMs),
-    );
+    await _savePlaybackMaps();
   }
 
   Future<void> clearPlaybackPosition(String mediaPath) async {
-    if (_playbackPositionsMs.remove(mediaPath) != null) {
-      await _prefs.setString(
-        _keyPlaybackPositions,
-        jsonEncode(_playbackPositionsMs),
-      );
+    final removedPos = _playbackPositionsMs.remove(mediaPath) != null;
+    final removedDur = _playbackDurationsMs.remove(mediaPath) != null;
+    if (removedPos || removedDur) {
+      await _savePlaybackMaps();
+    }
+  }
+
+  Future<void> clearPlaybackPositionsByPrefix(String urlPrefix) async {
+    if (urlPrefix.isEmpty) return;
+    final beforePos = _playbackPositionsMs.length;
+    final beforeDur = _playbackDurationsMs.length;
+    _playbackPositionsMs.removeWhere((key, _) => key.startsWith(urlPrefix));
+    _playbackDurationsMs.removeWhere((key, _) => key.startsWith(urlPrefix));
+    if (_playbackPositionsMs.length != beforePos ||
+        _playbackDurationsMs.length != beforeDur) {
+      await _savePlaybackMaps();
     }
   }
 
   Future<void> movePlaybackPosition(String oldPath, String newPath) async {
-    final saved = _playbackPositionsMs.remove(oldPath);
-    if (saved == null) return;
-    _playbackPositionsMs[newPath] = saved;
-    await _prefs.setString(
-      _keyPlaybackPositions,
-      jsonEncode(_playbackPositionsMs),
-    );
+    final savedPos = _playbackPositionsMs.remove(oldPath);
+    final savedDur = _playbackDurationsMs.remove(oldPath);
+    if (savedPos == null && savedDur == null) return;
+    if (savedPos != null) _playbackPositionsMs[newPath] = savedPos;
+    if (savedDur != null) _playbackDurationsMs[newPath] = savedDur;
+    await _savePlaybackMaps();
   }
 
   static String normalizeExtension(String raw) {
@@ -426,19 +507,62 @@ class AppSettings extends ChangeNotifier {
   Future<List<String>> addCustomExtensions(String rawInput) async {
     final tokens = rawInput.split(RegExp(r'[,;\s]+'));
     final added = <String>[];
+    var changedCustom = false;
+    var changedDefaults = false;
     for (final token in tokens) {
       final normalized = normalizeExtension(token);
       if (normalized.isEmpty) continue;
-      if (defaultExtensions.contains(normalized)) continue;
+      if (defaultExtensions.contains(normalized)) {
+        if (_disabledDefaultExtensions.remove(normalized)) {
+          changedDefaults = true;
+          added.add(normalized);
+        }
+        continue;
+      }
       if (_customExtensions.contains(normalized)) continue;
       _customExtensions.add(normalized);
+      changedCustom = true;
       added.add(normalized);
     }
-    if (added.isNotEmpty) {
+    if (changedCustom) {
       await _prefs.setStringList(_keyCustomExtensions, _customExtensions);
+    }
+    if (changedDefaults) {
+      await _prefs.setStringList(
+        _keyDisabledDefaultExtensions,
+        _disabledDefaultExtensions.toList(),
+      );
+    }
+    if (added.isNotEmpty) {
       notifyListeners();
     }
     return added;
+  }
+
+  /// Removes a custom extension or hides a built-in extension from scanning.
+  Future<bool> removeExtension(String ext) async {
+    final normalized = normalizeExtension(ext);
+    if (normalized.isEmpty) return false;
+    if (defaultExtensions.contains(normalized)) {
+      if (!_disabledDefaultExtensions.add(normalized)) return false;
+      await _prefs.setStringList(
+        _keyDisabledDefaultExtensions,
+        _disabledDefaultExtensions.toList(),
+      );
+      notifyListeners();
+      return true;
+    }
+    return removeCustomExtension(normalized);
+  }
+
+  /// Restores all previously removed built-in video extensions.
+  Future<int> restoreDefaultExtensions() async {
+    final count = _disabledDefaultExtensions.length;
+    if (count == 0) return 0;
+    _disabledDefaultExtensions.clear();
+    await _prefs.setStringList(_keyDisabledDefaultExtensions, const []);
+    notifyListeners();
+    return count;
   }
 
   Future<bool> removeCustomExtension(String ext) async {
@@ -463,6 +587,43 @@ class AppSettings extends ChangeNotifier {
     _jsOverlayEnabled = enabled;
     await _prefs.setBool(_keyJsOverlayEnabled, enabled);
     notifyListeners();
+  }
+
+  List<WebDavServer> get webDavServers => List.unmodifiable(_webDavServers);
+
+  WebDavServer? getWebDavServer(String id) {
+    for (final server in _webDavServers) {
+      if (server.id == id) return server;
+    }
+    return null;
+  }
+
+  Future<void> _saveWebDavServers() async {
+    final encoded = jsonEncode(_webDavServers.map((s) => s.toJson()).toList());
+    await _prefs.setString(_keyWebDavServers, encoded);
+  }
+
+  Future<void> addWebDavServer(WebDavServer server) async {
+    _webDavServers.add(server);
+    await _saveWebDavServers();
+    notifyListeners();
+  }
+
+  Future<void> updateWebDavServer(WebDavServer server) async {
+    final idx = _webDavServers.indexWhere((s) => s.id == server.id);
+    if (idx < 0) return;
+    _webDavServers[idx] = server;
+    await _saveWebDavServers();
+    notifyListeners();
+  }
+
+  Future<bool> deleteWebDavServer(String serverId) async {
+    final idx = _webDavServers.indexWhere((s) => s.id == serverId);
+    if (idx < 0) return false;
+    _webDavServers.removeAt(idx);
+    await _saveWebDavServers();
+    notifyListeners();
+    return true;
   }
 
   Future<void> setGridView(bool grid) async {

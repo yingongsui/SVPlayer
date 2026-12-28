@@ -8,6 +8,10 @@ class MediaItem {
     required this.sizeBytes,
     required this.modifiedAt,
     required this.folderName,
+    this.isRemote = false,
+    this.httpHeaders = const {},
+    this.allowSelfSignedTls = false,
+    this.webdavServerId,
   });
 
   final String path;
@@ -16,6 +20,10 @@ class MediaItem {
   final int sizeBytes;
   final DateTime modifiedAt;
   final String folderName;
+  final bool isRemote;
+  final Map<String, String> httpHeaders;
+  final bool allowSelfSignedTls;
+  final String? webdavServerId;
 
   factory MediaItem.fromStat({
     required String path,
@@ -32,6 +40,31 @@ class MediaItem {
       sizeBytes: sizeBytes,
       modifiedAt: modifiedAt,
       folderName: folder.isEmpty ? parent : folder,
+    );
+  }
+
+  factory MediaItem.fromWebDav({
+    required String url,
+    required String name,
+    required int sizeBytes,
+    required DateTime modifiedAt,
+    required String folderName,
+    Map<String, String> httpHeaders = const {},
+    bool allowSelfSignedTls = false,
+    String? webdavServerId,
+  }) {
+    final ext = p.extension(name).replaceFirst('.', '').toLowerCase();
+    return MediaItem(
+      path: url,
+      name: name,
+      extension: ext,
+      sizeBytes: sizeBytes,
+      modifiedAt: modifiedAt,
+      folderName: folderName,
+      isRemote: true,
+      httpHeaders: httpHeaders,
+      allowSelfSignedTls: allowSelfSignedTls,
+      webdavServerId: webdavServerId,
     );
   }
 

@@ -31,17 +31,43 @@ class SvPlayerApp extends StatelessWidget {
       brightness: Brightness.dark,
     ).copyWith(primary: kDodgerBlue);
 
+    ThemeData buildTheme(ColorScheme scheme) {
+      return ThemeData(
+        colorScheme: scheme,
+        useMaterial3: true,
+        appBarTheme: const AppBarTheme(
+          centerTitle: false,
+          scrolledUnderElevation: 0.5,
+          titleSpacing: 16,
+        ),
+        cardTheme: CardThemeData(
+          elevation: 0,
+          margin: EdgeInsets.zero,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+        dividerTheme: DividerThemeData(
+          space: 1,
+          thickness: 0.6,
+          color: scheme.outlineVariant.withValues(alpha: 0.5),
+        ),
+        sliderTheme: SliderThemeData(
+          trackHeight: 3,
+          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+          overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+          activeTrackColor: kDodgerBlue,
+          thumbColor: kDodgerBlue,
+          inactiveTrackColor: Colors.white24,
+        ),
+      );
+    }
+
     return MaterialApp(
       title: 'SVPlayer',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: lightScheme,
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: darkScheme,
-        useMaterial3: true,
-      ),
+      theme: buildTheme(lightScheme),
+      darkTheme: buildTheme(darkScheme),
       home: MediaLibraryPage(settings: settings),
     );
   }

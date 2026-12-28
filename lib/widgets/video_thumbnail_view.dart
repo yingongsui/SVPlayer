@@ -11,12 +11,22 @@ class VideoThumbnailView extends StatefulWidget {
     required this.extensionLabel,
     this.isCustomExtension = false,
     this.borderRadius = 8,
+    this.isRemote = false,
+    this.cacheKey,
+    this.httpHeaders,
+    this.allowRemoteFetch = false,
+    this.progress,
   });
 
   final String videoPath;
   final String extensionLabel;
   final bool isCustomExtension;
   final double borderRadius;
+  final bool isRemote;
+  final String? cacheKey;
+  final Map<String, String>? httpHeaders;
+  final bool allowRemoteFetch;
+  final double? progress;
 
   @override
   State<VideoThumbnailView> createState() => _VideoThumbnailViewState();
@@ -25,6 +35,11 @@ class VideoThumbnailView extends StatefulWidget {
 class _VideoThumbnailViewState extends State<VideoThumbnailView> {
   Uint8List? _bytes;
   bool _loaded = false;
+
+  String get _effectiveKey =>
+      (widget.cacheKey != null && widget.cacheKey!.isNotEmpty)
+          ? widget.cacheKey!
+          : widget.videoPath;
 
   @override
   void initState() {
@@ -42,35 +57,50 @@ class _VideoThumbnailViewState extends State<VideoThumbnailView> {
   @override
   void didUpdateWidget(covariant VideoThumbnailView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.videoPath != widget.videoPath) {
+    if (oldWidget.videoPath != widget.videoPath ||
+        oldWidget.cacheKey != widget.cacheKey ||
+        oldWidget.allowRemoteFetch != widget.allowRemoteFetch) {
       _loadThumbnail();
     }
   }
 
   void _handleServiceUpdate() {
     if (!mounted) return;
-    final cached = ThumbnailService.instance.getCached(widget.videoPath);
+    final key = _effectiveKey;
+    final cached = ThumbnailService.instance.getCached(key);
     if (cached != _bytes) {
       setState(() {
         _bytes = cached;
-        _loaded = ThumbnailService.instance.hasCachedEntry(widget.videoPath);
+        _loaded = ThumbnailService.instance.hasCachedEntry(key);
       });
     }
   }
 
   void _loadThumbnail() {
     final service = ThumbnailService.instance;
-    if (service.hasCachedEntry(widget.videoPath)) {
-      _bytes = service.getCached(widget.videoPath);
-      _loaded = true;
-      return;
+    final key = _effectiveKey;
+    if (service.hasCachedEntry(key)) {
+      final cached = service.getCached(key);
+      if (!widget.isRemote || cached != null || !widget.allowRemoteFetch) {
+        _bytes = cached;
+        _loaded = true;
+        return;
+      }
     }
 
     _bytes = null;
     _loaded = false;
-    final targetPath = widget.videoPath;
-    service.load(targetPath).then((data) {
-      if (!mounted || widget.videoPath != targetPath) return;
+    final targetKey = key;
+    final future = widget.isRemote
+        ? service.loadRemote(
+            widget.videoPath,
+            fingerprint: key,
+            httpHeaders: widget.httpHeaders,
+            allowNetwork: widget.allowRemoteFetch,
+          )
+        : service.load(widget.videoPath);
+    future.then((data) {
+      if (!mounted || _effectiveKey != targetKey) return;
       setState(() {
         _bytes = data;
         _loaded = true;
@@ -104,33 +134,70 @@ class _VideoThumbnailViewState extends State<VideoThumbnailView> {
               color: colorScheme.surfaceContainerHighest,
               child: Center(
                 child: Icon(
-                  Icons.movie_outlined,
+                  widget.isRemote
+                      ? Icons.ondemand_video_outlined
+                      : Icons.movie_outlined,
                   color: colorScheme.onSurfaceVariant,
                   size: 24,
                 ),
               ),
             ),
-          Positioned(
-            left: 4,
-            bottom: 4,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-              decoration: BoxDecoration(
-                color: badgeBg.withValues(alpha: 0.9),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              child: Text(
-                widget.extensionLabel.toUpperCase(),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 9,
-                  fontWeight: FontWeight.w700,
-                  color: badgeFg,
+          if (_loaded && _bytes != null)
+            const Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 26,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [Colors.black54, Colors.transparent],
+                  ),
                 ),
               ),
             ),
-          ),
+          if (widget.extensionLabel.isNotEmpty)
+            Positioned(
+              left: 5,
+              bottom: widget.progress != null && widget.progress! > 0 ? 7 : 5,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                decoration: BoxDecoration(
+                  color: badgeBg.withValues(alpha: 0.92),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  widget.extensionLabel.toUpperCase(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 9,
+                    fontWeight: FontWeight.w700,
+                    color: badgeFg,
+                  ),
+                ),
+              ),
+            ),
+          if (widget.progress != null && widget.progress! > 0)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 3,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  const ColoredBox(color: Colors.black38),
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: widget.progress!.clamp(0.0, 1.0),
+                    child: ColoredBox(color: colorScheme.primary),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );

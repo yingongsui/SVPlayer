@@ -78,12 +78,34 @@ class MainActivity : FlutterActivity() {
                         val path = call.argument<String>("path")
                         val maxWidth = call.argument<Int>("maxWidth") ?: 320
                         val quality = call.argument<Int>("quality") ?: 65
+                        val fingerprint = call.argument<String>("fingerprint")
+                        val cacheOnly = call.argument<Boolean>("cacheOnly") ?: false
+                        val rawHeaders = call.argument<Map<*, *>>("headers")
+                        val headers = rawHeaders
+                            ?.entries
+                            ?.mapNotNull { (k, v) ->
+                                val key = k as? String
+                                val value = v as? String
+                                if (key != null && value != null) key to value else null
+                            }
+                            ?.toMap()
                         if (path.isNullOrBlank()) {
                             result.success(null)
                             return@setMethodCallHandler
                         }
-                        runBackground(mediaExecutor) {
-                            val bytes = loadOrExtractThumbnail(path, maxWidth, quality)
+                        val isRemote = path.startsWith("http://", ignoreCase = true) ||
+                            path.startsWith("https://", ignoreCase = true)
+                        val executor = if (isRemote && !cacheOnly) networkExecutor else mediaExecutor
+                        runBackground(executor) {
+                            val bytes = loadOrExtractThumbnail(
+                                path = path,
+                                maxWidth = maxWidth,
+                                quality = quality,
+                                fingerprint = fingerprint,
+                                headers = headers,
+                                cacheOnly = cacheOnly,
+                                isRemote = isRemote,
+                            )
                             postResult {
                                 result.success(bytes)
                             }
@@ -95,12 +117,13 @@ class MainActivity : FlutterActivity() {
                         val bytes = call.argument<ByteArray>("bytes")
                         val maxWidth = call.argument<Int>("maxWidth") ?: 320
                         val quality = call.argument<Int>("quality") ?: 65
+                        val fingerprint = call.argument<String>("fingerprint")
                         if (path.isNullOrBlank() || bytes == null || bytes.isEmpty()) {
                             result.success(null)
                             return@setMethodCallHandler
                         }
                         runBackground(mediaExecutor) {
-                            val saved = saveThumbnailToCache(path, bytes, maxWidth, quality)
+                            val saved = saveThumbnailToCache(path, bytes, maxWidth, quality, fingerprint)
                             postResult {
                                 result.success(saved)
                             }
@@ -109,15 +132,27 @@ class MainActivity : FlutterActivity() {
 
                     "deleteThumbnail" -> {
                         val path = call.argument<String>("path")
+                        val fingerprint = call.argument<String>("fingerprint")
                         if (!path.isNullOrBlank()) {
                             runBackground(mediaExecutor) {
                                 try {
-                                    thumbnailCacheFile(path).delete()
+                                    thumbnailCacheFile(path, fingerprint).delete()
                                 } catch (_: Throwable) {
                                 }
                             }
                         }
                         result.success(null)
+                    }
+
+                    "deleteThumbnailsByPrefix" -> {
+                        val prefix = call.argument<String>("prefix") ?: ""
+                        val fingerprints = call.argument<List<String>>("fingerprints") ?: emptyList()
+                        runBackground(mediaExecutor) {
+                            deleteRemoteThumbnails(prefix, fingerprints)
+                            postResult {
+                                result.success(null)
+                            }
+                        }
                     }
 
                     else -> result.notImplemented()
@@ -803,21 +838,91 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun thumbnailCacheFile(videoPath: String): File {
-        val file = File(videoPath)
-        val fingerprint = try {
-            if (file.exists()) {
-                "$videoPath|${file.length()}|${file.lastModified()}"
-            } else {
+    private fun thumbnailCacheFile(videoPath: String, customFingerprint: String? = null): File {
+        val fingerprint = if (!customFingerprint.isNullOrBlank()) {
+            customFingerprint
+        } else {
+            val file = File(videoPath)
+            try {
+                if (file.exists()) {
+                    "$videoPath|${file.length()}|${file.lastModified()}"
+                } else {
+                    videoPath
+                }
+            } catch (_: Throwable) {
                 videoPath
             }
-        } catch (_: Throwable) {
-            videoPath
         }
         val hash = MessageDigest.getInstance("SHA-1")
             .digest(fingerprint.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
         return File(thumbnailDir, "$hash.jpg")
+    }
+
+    private val remoteThumbIndexLock = Any()
+
+    private val remoteThumbIndexFile: File by lazy {
+        File(thumbnailDir, "remote_index.tsv")
+    }
+
+    private fun isHttpUrl(value: String): Boolean =
+        value.startsWith("http://", ignoreCase = true) ||
+            value.startsWith("https://", ignoreCase = true)
+
+    private fun recordRemoteThumbnail(fileName: String, url: String) {
+        if (!isHttpUrl(url)) return
+        synchronized(remoteThumbIndexLock) {
+            try {
+                val safeUrl = url.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+                remoteThumbIndexFile.appendText("$fileName\t$safeUrl\n", Charsets.UTF_8)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun deleteRemoteThumbnails(prefix: String, fingerprints: List<String>) {
+        // Delete explicit fingerprints (covers thumbnails cached before indexing existed).
+        for (fp in fingerprints) {
+            if (fp.isBlank()) continue
+            try {
+                thumbnailCacheFile(fp, fp).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        if (prefix.isBlank()) return
+        synchronized(remoteThumbIndexLock) {
+            try {
+                if (!remoteThumbIndexFile.exists()) return
+                val kept = ArrayList<String>()
+                val toDelete = HashSet<String>()
+                remoteThumbIndexFile.forEachLine(Charsets.UTF_8) { line ->
+                    val tab = line.indexOf('\t')
+                    if (tab <= 0) return@forEachLine
+                    val fileName = line.substring(0, tab)
+                    val url = line.substring(tab + 1)
+                    if (url.startsWith(prefix)) {
+                        toDelete.add(fileName)
+                    } else {
+                        kept.add(line)
+                    }
+                }
+                for (fileName in toDelete) {
+                    try {
+                        File(thumbnailDir, fileName).delete()
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (kept.isEmpty()) {
+                    remoteThumbIndexFile.delete()
+                } else {
+                    writeBytesAtomically(
+                        remoteThumbIndexFile,
+                        (kept.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8),
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun writeBytesAtomically(target: File, bytes: ByteArray) {
@@ -836,17 +941,31 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun loadOrExtractThumbnail(path: String, maxWidth: Int, quality: Int): ByteArray? {
-        val cacheFile = thumbnailCacheFile(path)
+    private fun loadOrExtractThumbnail(
+        path: String,
+        maxWidth: Int,
+        quality: Int,
+        fingerprint: String? = null,
+        headers: Map<String, String>? = null,
+        cacheOnly: Boolean = false,
+        isRemote: Boolean = false,
+    ): ByteArray? {
+        val cacheFile = thumbnailCacheFile(path, fingerprint)
         try {
             if (cacheFile.exists() && cacheFile.length() > 0) {
                 return cacheFile.readBytes()
             }
         } catch (_: Throwable) {
         }
-        val extracted = extractThumbnail(path, maxWidth, quality)
+        if (cacheOnly) {
+            return null
+        }
+        val extracted = extractThumbnail(path, maxWidth, quality, headers, isRemote)
         if (extracted != null && extracted.isNotEmpty()) {
             writeBytesAtomically(cacheFile, extracted)
+            if (isRemote || isHttpUrl(path)) {
+                recordRemoteThumbnail(cacheFile.name, path)
+            }
         }
         return extracted
     }
@@ -856,6 +975,7 @@ class MainActivity : FlutterActivity() {
         rawBytes: ByteArray,
         maxWidth: Int,
         quality: Int,
+        fingerprint: String? = null,
     ): ByteArray? {
         var bitmap: Bitmap? = null
         var scaled: Bitmap? = null
@@ -885,7 +1005,11 @@ class MainActivity : FlutterActivity() {
             } else {
                 return null
             }
-            writeBytesAtomically(thumbnailCacheFile(path), targetBytes)
+            val targetFile = thumbnailCacheFile(path, fingerprint)
+            writeBytesAtomically(targetFile, targetBytes)
+            if (isHttpUrl(path)) {
+                recordRemoteThumbnail(targetFile.name, path)
+            }
             targetBytes
         } catch (_: Throwable) {
             null
@@ -897,12 +1021,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun extractThumbnail(path: String, maxWidth: Int, quality: Int): ByteArray? {
+    private fun extractThumbnail(
+        path: String,
+        maxWidth: Int,
+        quality: Int,
+        headers: Map<String, String>? = null,
+        isRemote: Boolean = false,
+    ): ByteArray? {
         val retriever = MediaMetadataRetriever()
         var bitmap: Bitmap? = null
         var scaled: Bitmap? = null
         return try {
-            retriever.setDataSource(path)
+            if (isRemote) {
+                retriever.setDataSource(path, headers ?: emptyMap())
+            } else {
+                retriever.setDataSource(path)
+            }
             bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     1_000_000L,

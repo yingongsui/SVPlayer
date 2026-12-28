@@ -3,22 +3,22 @@ enum HwdecMode {
   autoSafe(
     'auto-safe',
     'Auto (Prefer HW)',
-    'Uses hardware decoding when supported, falls back to software safely',
+    'HW decode when supported; falls back to SW safely.',
   ),
   mediacodec(
     'mediacodec',
     'Hardware (MediaCodec)',
-    'Lowest power usage; some rare codecs may fail',
+    'Lowest power; rare codecs may fail to decode.',
   ),
   mediacodecCopy(
     'mediacodec-copy',
     'Hardware Copy (Copy)',
-    'Balances performance and compatibility for filters or glitches',
+    'HW + CPU copy; better filter and sync compatibility.',
   ),
   software(
     'no',
     'Software (CPU)',
-    'Best compatibility; high bitrate videos may use more battery',
+    'Best compatibility; higher CPU and battery use.',
   );
 
   const HwdecMode(this.mpvValue, this.label, this.description);

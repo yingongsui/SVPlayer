@@ -5,10 +5,14 @@ import 'package:permission_handler/permission_handler.dart';
 
 import '../models/hwdec_mode.dart';
 import '../models/js_script.dart';
+import '../models/webdav_server.dart';
 import '../scripts/demo_overlay_script.dart';
 import '../services/app_settings.dart';
 import '../services/media_scanner.dart';
 import '../services/script_io_service.dart';
+import '../services/secret_store.dart';
+import '../services/thumbnail_service.dart';
+import '../services/webdav_service.dart';
 import '../widgets/floating_pill.dart';
 import '../widgets/sv_menu_sheet.dart';
 import 'script_editor_page.dart';
@@ -17,9 +21,13 @@ class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
     required this.settings,
+    this.initialAllFilesGranted = false,
+    this.initialVolumes = const [],
   });
 
   final AppSettings settings;
+  final bool initialAllFilesGranted;
+  final List<StorageVolumeInfo> initialVolumes;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -28,24 +36,165 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _extController = TextEditingController();
   final MediaScanner _scanner = const MediaScanner();
-  List<StorageVolumeInfo> _volumes = const [];
-  bool _showDefaultExtensions = false;
-  bool _allFilesGranted = false;
+  late List<StorageVolumeInfo> _volumes;
+  final Map<String, ({int folders, int videos})> _webDavIndexCounts = {};
+  final Set<String> _scanningWebDavIds = {};
+  late bool _allFilesGranted;
 
   @override
   void initState() {
     super.initState();
+    _allFilesGranted = widget.initialAllFilesGranted;
+    _volumes = widget.initialVolumes;
     _checkAllFilesPermission();
     _loadVolumes();
+    _loadWebDavIndexCounts();
+  }
+
+  Future<void> _loadWebDavIndexCounts() async {
+    final next = <String, ({int folders, int videos})>{};
+    for (final server in widget.settings.webDavServers) {
+      if (!server.indexSubfolders) continue;
+      final cached = await WebDavService.loadCachedIndex(server);
+      if (cached == null) continue;
+      final videoCount = cached.fold<int>(
+        0,
+        (sum, folder) => sum + folder.videos.length,
+      );
+      next[server.id] = (folders: cached.length, videos: videoCount);
+    }
+    if (!mounted) return;
+    setState(() {
+      _webDavIndexCounts
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
+  Future<void> _showWebDavEditor({WebDavServer? existing}) async {
+    final existingPassword = existing == null
+        ? ''
+        : await SecretStore.instance.readWebDavPassword(existing.id);
+    if (!mounted) return;
+    final saved = await showDialog<({WebDavServer server, String password})>(
+      context: context,
+      builder: (_) => _WebDavServerDialog(
+        existing: existing,
+        initialPassword: existingPassword,
+      ),
+    );
+    if (saved == null || !mounted) return;
+
+    await SecretStore.instance.saveWebDavPassword(
+      saved.server.id,
+      saved.password,
+    );
+    if (existing == null) {
+      await widget.settings.addWebDavServer(saved.server);
+    } else {
+      await widget.settings.updateWebDavServer(saved.server);
+    }
+    await _loadWebDavIndexCounts();
+    if (!mounted) return;
+    FloatingPill.show(
+      context,
+      existing == null
+          ? 'Added ${saved.server.name}'
+          : 'Updated ${saved.server.name}',
+    );
+  }
+
+  Future<void> _checkAndSyncWebDavServer(WebDavServer server) async {
+    if (_scanningWebDavIds.contains(server.id)) return;
+    setState(() => _scanningWebDavIds.add(server.id));
+    FloatingPill.show(
+      context,
+      server.indexSubfolders
+          ? 'Checking & scanning ${server.name}...'
+          : 'Testing ${server.name}...',
+    );
+    try {
+      final password = await SecretStore.instance.readWebDavPassword(server.id);
+      if (server.indexSubfolders) {
+        final folders = await WebDavService.scanRecursive(
+          server,
+          password: password,
+          extensions: widget.settings.allExtensions,
+        );
+        await WebDavService.saveCachedIndex(server, folders);
+        if (!mounted) return;
+        final videos = folders.fold<int>(0, (sum, f) => sum + f.videos.length);
+        setState(() {
+          _webDavIndexCounts[server.id] =
+              (folders: folders.length, videos: videos);
+        });
+        FloatingPill.show(
+          context,
+          'Connected · ${folders.length} folders, $videos videos',
+        );
+      } else {
+        await WebDavService.testConnection(server, password: password);
+        if (!mounted) return;
+        FloatingPill.show(context, 'Connected to ${server.name}');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      FloatingPill.show(context, '$e', duration: const Duration(seconds: 3));
+    } finally {
+      if (mounted) {
+        setState(() => _scanningWebDavIds.remove(server.id));
+      }
+    }
+  }
+
+  Future<void> _deleteWebDavServer(WebDavServer server) async {
+    final fingerprints = <String>[];
+    final cached = await WebDavService.loadCachedIndex(server);
+    if (cached != null) {
+      for (final folder in cached) {
+        for (final video in folder.videos) {
+          fingerprints.add(
+            ThumbnailService.remoteCacheKey(
+              url: video.url,
+              sizeBytes: video.sizeBytes,
+              modifiedAt: video.modifiedAt,
+            ),
+          );
+        }
+      }
+    }
+    await ThumbnailService.instance.removeByUrlPrefix(
+      server.directoryUrl,
+      fingerprints: fingerprints,
+    );
+    await widget.settings.clearPlaybackPositionsByPrefix(server.directoryUrl);
+    await SecretStore.instance.deleteWebDavPassword(server.id);
+    await WebDavService.deleteCachedIndex(server.id);
+    await widget.settings.deleteWebDavServer(server.id);
+    if (!mounted) return;
+    setState(() => _webDavIndexCounts.remove(server.id));
+    FloatingPill.show(context, 'Removed ${server.name}');
+  }
+
+  bool _volumesEqual(List<StorageVolumeInfo> a, List<StorageVolumeInfo> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].path != b[i].path ||
+          a[i].label != b[i].label ||
+          a[i].isRemovable != b[i].isRemovable ||
+          a[i].canList != b[i].canList) {
+        return false;
+      }
+    }
+    return true;
   }
 
   Future<void> _loadVolumes() async {
     final volumes = await _scanner.discoverStorageVolumes();
-    if (mounted) {
-      setState(() {
-        _volumes = volumes;
-      });
-    }
+    if (!mounted || _volumesEqual(volumes, _volumes)) return;
+    setState(() {
+      _volumes = volumes;
+    });
   }
 
   @override
@@ -57,11 +206,10 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _checkAllFilesPermission() async {
     if (!Platform.isAndroid) return;
     final granted = await Permission.manageExternalStorage.isGranted;
-    if (mounted) {
-      setState(() {
-        _allFilesGranted = granted;
-      });
-    }
+    if (!mounted || granted == _allFilesGranted) return;
+    setState(() {
+      _allFilesGranted = granted;
+    });
   }
 
   Future<void> _requestAllFilesPermission() async {
@@ -72,10 +220,11 @@ class _SettingsPageState extends State<SettingsPage> {
       _allFilesGranted = status.isGranted;
     });
     if (status.isGranted) {
-      _showSnack('All Files Access granted');
+      FloatingPill.show(context, 'All Files Access granted');
       await _loadVolumes();
     } else {
-      _showSnack(
+      FloatingPill.show(
+        context,
         'Enable All Files Access in system settings to scan SD cards and custom extensions',
       );
     }
@@ -84,21 +233,23 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _handleAddExtensions() async {
     final raw = _extController.text.trim();
     if (raw.isEmpty) {
-      _showSnack('Enter an extension, e.g. dat or .myvid');
+      FloatingPill.show(context, 'Enter an extension, e.g. dat or .myvid');
       return;
     }
     final added = await widget.settings.addCustomExtensions(raw);
     if (!mounted) return;
     if (added.isEmpty) {
-      _showSnack('No new extensions added (already built-in or duplicate)');
+      FloatingPill.show(
+        context,
+        'No new extensions added (already enabled or duplicate)',
+      );
     } else {
       _extController.clear();
-      _showSnack('Added: ${added.map((e) => '.$e').join(', ')}');
+      FloatingPill.show(
+        context,
+        'Added: ${added.map((e) => '.$e').join(', ')}',
+      );
     }
-  }
-
-  void _showSnack(String message) {
-    FloatingPill.show(context, message);
   }
 
   Future<void> _showAddScriptSheet() async {
@@ -200,7 +351,7 @@ class _SettingsPageState extends State<SettingsPage> {
       final picked = await ScriptIoService.pickLocalScriptFile();
       if (!mounted || picked == null) return;
       if (picked.content.trim().isEmpty) {
-        _showSnack('Selected file is empty');
+        FloatingPill.show(context, 'Selected file is empty');
         return;
       }
       final fallbackName = picked.fileName.endsWith('.js')
@@ -215,10 +366,10 @@ class _SettingsPageState extends State<SettingsPage> {
         origin: 'file',
       );
       if (!mounted) return;
-      _showSnack('Imported ${script.name}');
+      FloatingPill.show(context, 'Imported ${script.name}');
     } catch (e) {
       if (!mounted) return;
-      _showSnack('Import failed: $e');
+      FloatingPill.show(context, 'Import failed: $e');
     }
   }
 
@@ -242,10 +393,10 @@ class _SettingsPageState extends State<SettingsPage> {
     if (parsed == null ||
         !(parsed.scheme == 'http' || parsed.scheme == 'https') ||
         parsed.host.isEmpty) {
-      _showSnack('Enter a valid http:// or https:// URL');
+      FloatingPill.show(context, 'Enter a valid http:// or https:// URL');
       return;
     }
-    _showSnack('Downloading script...');
+    FloatingPill.show(context, 'Downloading script...');
     try {
       final source = await ScriptIoService.fetchScriptFromUrl(url);
       final meta = ScriptIoService.parseMetadata(source);
@@ -261,10 +412,10 @@ class _SettingsPageState extends State<SettingsPage> {
         sourceUrl: url,
       );
       if (!mounted) return;
-      _showSnack('Installed ${script.name}');
+      FloatingPill.show(context, 'Installed ${script.name}');
     } catch (e) {
       if (!mounted) return;
-      _showSnack('Install failed: $e');
+      FloatingPill.show(context, 'Install failed: $e');
     }
   }
 
@@ -272,9 +423,12 @@ class _SettingsPageState extends State<SettingsPage> {
     final count = await widget.settings.restoreDefaultScripts();
     if (!mounted) return;
     if (count == 0) {
-      _showSnack('All default scripts are already installed');
+      FloatingPill.show(context, 'All default scripts are already installed');
     } else {
-      _showSnack('Restored $count default script${count == 1 ? '' : 's'}');
+      FloatingPill.show(
+        context,
+        'Restored $count default script${count == 1 ? '' : 's'}',
+      );
     }
   }
 
@@ -286,11 +440,11 @@ class _SettingsPageState extends State<SettingsPage> {
       );
       if (!mounted) return;
       if (ok) {
-        _showSnack('Exported ${script.name}');
+        FloatingPill.show(context, 'Exported ${script.name}');
       }
     } catch (e) {
       if (!mounted) return;
-      _showSnack('Export failed: $e');
+      FloatingPill.show(context, 'Export failed: $e');
     }
   }
 
@@ -315,7 +469,7 @@ class _SettingsPageState extends State<SettingsPage> {
     if (confirm != true || !mounted) return;
     await widget.settings.deleteScript(script.id);
     if (!mounted) return;
-    _showSnack('Deleted ${script.name}');
+    FloatingPill.show(context, 'Deleted ${script.name}');
   }
 
   @override
@@ -342,77 +496,456 @@ class _SettingsPageState extends State<SettingsPage> {
                   subtitle:
                       'Android 11+ restricts non-standard extensions. All Files Access is recommended for custom extensions and SD cards.',
                 ),
-                const SizedBox(height: 8),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    _allFilesGranted
-                        ? 'All Files Access granted'
-                        : 'All Files Access not granted',
+                const SizedBox(height: 10),
+                Card(
+                  margin: EdgeInsets.zero,
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(
+                      color: _allFilesGranted
+                          ? Colors.green.withValues(alpha: 0.45)
+                          : colorScheme.outlineVariant.withValues(alpha: 0.4),
+                    ),
                   ),
-                  trailing: _allFilesGranted
-                      ? const Icon(Icons.verified, color: Colors.green)
-                      : OutlinedButton(
-                          onPressed: _requestAllFilesPermission,
-                          child: const Text('Grant'),
-                        ),
+                  color: _allFilesGranted
+                      ? Colors.green.withValues(alpha: 0.08)
+                      : colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.35),
+                  child: ListTile(
+                    leading: Icon(
+                      _allFilesGranted
+                          ? Icons.verified_outlined
+                          : Icons.folder_off_outlined,
+                      color: _allFilesGranted
+                          ? Colors.green
+                          : colorScheme.onSurfaceVariant,
+                    ),
+                    title: Text(
+                      _allFilesGranted
+                          ? 'All Files Access granted'
+                          : 'All Files Access not granted',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      _allFilesGranted
+                          ? 'Direct access enabled for SD cards and custom extensions'
+                          : 'Tap Grant to scan SD cards and custom extensions',
+                    ),
+                    trailing: _allFilesGranted
+                        ? const Icon(Icons.verified, color: Colors.green)
+                        : FilledButton.tonal(
+                            onPressed: _requestAllFilesPermission,
+                            child: const Text('Grant'),
+                          ),
+                  ),
                 ),
                 if (_volumes.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  ..._volumes.map(
-                    (volume) => Card(
-                      margin: const EdgeInsets.only(bottom: 6),
-                      elevation: 0,
-                      color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
-                      child: ListTile(
-                        dense: true,
-                        leading: Icon(
-                          volume.isRemovable ? Icons.sd_storage : Icons.phone_android,
-                        ),
-                        title: Text(volume.label),
-                        subtitle: Text(volume.path),
-                        trailing: Text(
-                          volume.canList ? 'Direct' : 'MediaStore',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: volume.canList ? Colors.green : Colors.orange,
+                  const SizedBox(height: 10),
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 210,
+                      mainAxisSpacing: 10,
+                      crossAxisSpacing: 10,
+                      mainAxisExtent: 102,
+                    ),
+                    itemCount: _volumes.length,
+                    itemBuilder: (context, index) {
+                      final volume = _volumes[index];
+                      final accent =
+                          volume.canList ? Colors.green : Colors.orange;
+                      return Material(
+                        color: colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.3),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          side: BorderSide(
+                            color: colorScheme.outlineVariant
+                                .withValues(alpha: 0.35),
                           ),
                         ),
-                      ),
-                    ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.all(10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 28,
+                                    height: 28,
+                                    decoration: BoxDecoration(
+                                      color: accent.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Icon(
+                                      volume.isRemovable
+                                          ? Icons.sd_storage
+                                          : Icons.phone_android,
+                                      size: 16,
+                                      color: accent,
+                                    ),
+                                  ),
+                                  const Spacer(),
+                                  Text(
+                                    volume.canList ? 'DIRECT' : 'MEDIASTORE',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                      color: accent,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                volume.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Expanded(
+                                child: Text(
+                                  volume.path,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    height: 1.2,
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ],
                 const Divider(height: 36),
               ],
 
-              // 2. Default Decoding Mode
+              // 2. WebDAV
+              Row(
+                children: [
+                  const Expanded(
+                    child: _SectionHeader(
+                      icon: Icons.cloud_outlined,
+                      title: 'WebDAV',
+                      subtitle: 'Stream videos from NAS, router, or WebDAV servers.',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: () => _showWebDavEditor(),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Add'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (settings.webDavServers.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.35),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: const Text(
+                    'No WebDAV servers configured. Tap Add to connect.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                )
+              else
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 210,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    mainAxisExtent: 152,
+                  ),
+                  itemCount: settings.webDavServers.length,
+                  itemBuilder: (context, index) {
+                    final server = settings.webDavServers[index];
+                    final isScanning = _scanningWebDavIds.contains(server.id);
+                    final counts = _webDavIndexCounts[server.id];
+                    final statusParts = <String>[
+                      if (server.indexSubfolders)
+                        counts != null
+                            ? '${counts.folders} folders, ${counts.videos} files'
+                            : 'Index on',
+                      if (server.fetchRemoteThumbnails) 'Thumbnails',
+                    ];
+                    return Material(
+                      key: ValueKey('webdav:${server.id}'),
+                      color: colorScheme.surfaceContainerHighest
+                          .withValues(alpha: 0.35),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: colorScheme.primary.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: colorScheme.primary
+                                        .withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: isScanning
+                                      ? SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: colorScheme.primary,
+                                          ),
+                                        )
+                                      : Icon(
+                                          Icons.cloud_queue_rounded,
+                                          size: 16,
+                                          color: colorScheme.primary,
+                                        ),
+                                ),
+                                const Spacer(),
+                                if (server.indexSubfolders)
+                                  Text(
+                                    'INDEXED',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                      color: colorScheme.primary,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              server.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              server.normalizedUrl,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Expanded(
+                              child: Text(
+                                statusParts.isEmpty
+                                    ? (server.hasUsername
+                                        ? server.username
+                                        : 'Manual browse')
+                                    : statusParts.join(' · '),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  height: 1.2,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            Divider(
+                              height: 1,
+                              color: colorScheme.outlineVariant
+                                  .withValues(alpha: 0.3),
+                            ),
+                            SizedBox(
+                              height: 32,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceEvenly,
+                                children: [
+                                  IconButton(
+                                    tooltip: server.indexSubfolders
+                                        ? 'Check & rescan'
+                                        : 'Test connection',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 30,
+                                    ),
+                                    onPressed: isScanning
+                                        ? null
+                                        : () =>
+                                            _checkAndSyncWebDavServer(server),
+                                    icon: Icon(
+                                      server.indexSubfolders
+                                          ? Icons.sync
+                                          : Icons.wifi_tethering,
+                                      size: 17,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Edit',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 30,
+                                    ),
+                                    onPressed: () =>
+                                        _showWebDavEditor(existing: server),
+                                    icon: const Icon(
+                                      Icons.edit_outlined,
+                                      size: 17,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Delete',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 30,
+                                    ),
+                                    onPressed: () =>
+                                        _deleteWebDavServer(server),
+                                    icon: Icon(
+                                      Icons.delete_outline,
+                                      size: 17,
+                                      color: colorScheme.error,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              const Divider(height: 36),
+
+              // 3. Default Decoding Mode
               const _SectionHeader(
                 icon: Icons.memory_outlined,
                 title: 'Default Decoding Mode',
                 subtitle: 'Maps to libmpv hwdec. You can also switch modes during playback.',
               ),
-              const SizedBox(height: 8),
-              ...HwdecMode.values.map((mode) {
-                final selected = settings.hwdecMode == mode;
-                return Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  elevation: 0,
-                  color: selected
-                      ? colorScheme.primaryContainer.withValues(alpha: 0.65)
-                      : colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
-                  child: ListTile(
-                    title: Text(mode.label),
-                    subtitle: Text(mode.description),
-                    trailing: selected
-                        ? Icon(Icons.check_circle, color: colorScheme.primary)
-                        : const Icon(Icons.circle_outlined),
-                    onTap: () => settings.setHwdecMode(mode),
-                  ),
-                );
-              }),
+              const SizedBox(height: 10),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: 210,
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  mainAxisExtent: 124,
+                ),
+                itemCount: HwdecMode.values.length,
+                itemBuilder: (context, index) {
+                  final mode = HwdecMode.values[index];
+                  final selected = settings.hwdecMode == mode;
+                  return Material(
+                    color: selected
+                        ? colorScheme.primary.withValues(alpha: 0.14)
+                        : colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.25),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(
+                        color: selected
+                            ? colorScheme.primary.withValues(alpha: 0.7)
+                            : colorScheme.outlineVariant
+                                .withValues(alpha: 0.35),
+                        width: selected ? 1.4 : 1.0,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () => settings.setHwdecMode(mode),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              mode.mpvValue,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: selected
+                                    ? colorScheme.primary
+                                    : colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              mode.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: selected ? colorScheme.primary : null,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Expanded(
+                              child: Text(
+                                mode.description,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  height: 1.25,
+                                  color: colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
 
-              // 3. JS Scripts
+              // 4. JS Scripts
               const Divider(height: 36),
               Row(
                 children: [
@@ -482,169 +1015,214 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 )
               else
-                ...scripts.map((script) {
-                  final enabled = settings.isScriptEnabled(script.id);
-                  return Card(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    elevation: 0,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      side: BorderSide(
-                        color: enabled
-                            ? colorScheme.primary.withValues(alpha: 0.35)
-                            : colorScheme.outlineVariant.withValues(alpha: 0.35),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 210,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    mainAxisExtent: 158,
+                  ),
+                  itemCount: scripts.length,
+                  itemBuilder: (context, index) {
+                    final script = scripts[index];
+                    final enabled = settings.isScriptEnabled(script.id);
+                    return Material(
+                      color: colorScheme.surfaceContainerHighest.withValues(
+                        alpha: enabled ? 0.45 : 0.25,
                       ),
-                    ),
-                    color: colorScheme.surfaceContainerHighest.withValues(
-                      alpha: enabled ? 0.45 : 0.25,
-                    ),
-                    child: Column(
-                      children: [
-                        SwitchListTile(
-                          value: enabled,
-                          onChanged: (value) =>
-                              settings.setScriptEnabled(script.id, value),
-                          secondary: Container(
-                            width: 38,
-                            height: 38,
-                            decoration: BoxDecoration(
-                              color: enabled
-                                  ? colorScheme.primary.withValues(alpha: 0.16)
-                                  : colorScheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(10),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(
+                          color: enabled
+                              ? colorScheme.primary.withValues(alpha: 0.4)
+                              : colorScheme.outlineVariant
+                                  .withValues(alpha: 0.35),
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  width: 28,
+                                  height: 28,
+                                  decoration: BoxDecoration(
+                                    color: enabled
+                                        ? colorScheme.primary
+                                            .withValues(alpha: 0.16)
+                                        : colorScheme.surfaceContainerHighest,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    'JS',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: enabled
+                                          ? colorScheme.primary
+                                          : colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                                const Spacer(),
+                                Transform.scale(
+                                  scale: 0.72,
+                                  alignment: Alignment.centerRight,
+                                  child: Switch(
+                                    value: enabled,
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    onChanged: (value) => settings
+                                        .setScriptEnabled(script.id, value),
+                                  ),
+                                ),
+                              ],
                             ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              'JS',
+                            const SizedBox(height: 6),
+                            Text(
+                              script.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'v${script.version} · ${script.originLabel}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w800,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
                                 color: enabled
                                     ? colorScheme.primary
                                     : colorScheme.onSurfaceVariant,
                               ),
                             ),
-                          ),
-                          title: Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                script.name,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 14,
+                            const SizedBox(height: 4),
+                            Expanded(
+                              child: Text(
+                                script.description,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  height: 1.25,
+                                  color: colorScheme.onSurfaceVariant,
                                 ),
                               ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: colorScheme.secondaryContainer,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  'v${script.version}',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    color: colorScheme.onSecondaryContainer,
-                                  ),
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: colorScheme.primary.withValues(alpha: 0.15),
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  script.originLabel,
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    color: colorScheme.primary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          subtitle: Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Text(
-                              script.description,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12),
                             ),
-                          ),
-                        ),
-                        Divider(
-                          height: 1,
-                          indent: 14,
-                          endIndent: 14,
-                          color: colorScheme.outlineVariant.withValues(alpha: 0.3),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              if (Platform.isAndroid)
-                                TextButton.icon(
-                                  onPressed: () => _exportScript(script),
-                                  icon: const Icon(
-                                    Icons.file_upload_outlined,
-                                    size: 16,
-                                  ),
-                                  label: const Text('Export'),
-                                ),
-                              TextButton.icon(
-                                onPressed: () {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute<void>(
-                                      builder: (_) => ScriptEditorPage(
-                                        settings: settings,
-                                        script: script,
+                            Divider(
+                              height: 1,
+                              color: colorScheme.outlineVariant
+                                  .withValues(alpha: 0.3),
+                            ),
+                            SizedBox(
+                              height: 32,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceEvenly,
+                                children: [
+                                  if (Platform.isAndroid)
+                                    IconButton(
+                                      tooltip: 'Export',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 32,
+                                        minHeight: 30,
+                                      ),
+                                      onPressed: () => _exportScript(script),
+                                      icon: const Icon(
+                                        Icons.file_upload_outlined,
+                                        size: 17,
                                       ),
                                     ),
-                                  );
-                                },
-                                icon: const Icon(Icons.edit_outlined, size: 16),
-                                label: const Text('Edit'),
+                                  IconButton(
+                                    tooltip: 'Edit',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 30,
+                                    ),
+                                    onPressed: () {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => ScriptEditorPage(
+                                            settings: settings,
+                                            script: script,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                    icon: const Icon(
+                                      Icons.edit_outlined,
+                                      size: 17,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Delete',
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 30,
+                                    ),
+                                    onPressed: () => _deleteScript(script),
+                                    icon: Icon(
+                                      Icons.delete_outline,
+                                      size: 17,
+                                      color: colorScheme.error,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  foregroundColor: colorScheme.error,
-                                ),
-                                onPressed: () => _deleteScript(script),
-                                icon: const Icon(Icons.delete_outline, size: 16),
-                                label: const Text('Delete'),
-                              ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                  );
-                }),
+                      ),
+                    );
+                  },
+                ),
 
-              // 4. Custom Video Extensions
+              // 5. Video Extensions
               const Divider(height: 36),
-              const _SectionHeader(
-                icon: Icons.extension_outlined,
-                title: 'Custom Video Extensions',
-                subtitle:
-                    'Scan non-standard extensions (e.g. dat, bin, myvid). Separate multiple values with commas or spaces.',
+              Row(
+                children: [
+                  const Expanded(
+                    child: _SectionHeader(
+                      icon: Icons.extension_outlined,
+                      title: 'Video Extensions',
+                      subtitle:
+                          'Remove any extension to hide those files. Neutral: built-in, blue: custom.',
+                    ),
+                  ),
+                  if (settings.disabledDefaultExtensions.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    TextButton.icon(
+                      onPressed: () async {
+                        final count = await settings.restoreDefaultExtensions();
+                        if (!context.mounted || count == 0) return;
+                        FloatingPill.show(
+                          context,
+                          'Restored $count built-in extension${count == 1 ? '' : 's'}',
+                        );
+                      },
+                      icon: const Icon(Icons.restore, size: 16),
+                      label: const Text('Restore'),
+                    ),
+                  ],
+                ],
               ),
               const SizedBox(height: 12),
               Row(
@@ -670,74 +1248,103 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
               ),
               const SizedBox(height: 12),
-              if (settings.customExtensions.isEmpty)
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Text(
-                    'No custom extensions added yet. Only built-in video formats are scanned.',
-                    style: TextStyle(fontSize: 13),
-                  ),
-                )
-              else
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: settings.customExtensions.map((ext) {
-                    return InputChip(
-                      label: Text('.$ext'),
-                      onDeleted: () => settings.removeCustomExtension(ext),
-                      deleteIconColor: colorScheme.onSurfaceVariant,
+              Builder(
+                builder: (context) {
+                  final activeDefaults = settings.activeDefaultExtensions;
+                  final customExts = settings.customExtensions;
+                  final totalCount = activeDefaults.length + customExts.length;
+                  if (totalCount == 0) {
+                    return Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.4),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Text(
+                        'No video extensions enabled. Add one above or tap Restore.',
+                        style: TextStyle(fontSize: 13),
+                      ),
                     );
-                  }).toList(),
-                ),
-              const SizedBox(height: 12),
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () {
-                  setState(() {
-                    _showDefaultExtensions = !_showDefaultExtensions;
-                  });
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
-                    children: [
-                      Icon(
-                        _showDefaultExtensions
-                            ? Icons.expand_less
-                            : Icons.expand_more,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        'Built-in Extensions (${AppSettings.defaultExtensions.length})',
-                        style: Theme.of(context).textTheme.bodyMedium,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (_showDefaultExtensions) ...[
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: AppSettings.defaultExtensions
-                      .map(
-                        (ext) => Chip(
-                          label: Text('.$ext'),
-                          visualDensity: VisualDensity.compact,
+                  }
+                  return GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 108,
+                      mainAxisSpacing: 8,
+                      crossAxisSpacing: 8,
+                      mainAxisExtent: 34,
+                    ),
+                    itemCount: totalCount,
+                    itemBuilder: (context, index) {
+                      final isCustom = index >= activeDefaults.length;
+                      final ext = isCustom
+                          ? customExts[index - activeDefaults.length]
+                          : activeDefaults[index];
+                      return Material(
+                        color: isCustom
+                            ? colorScheme.primary.withValues(alpha: 0.14)
+                            : colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.45),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          side: BorderSide(
+                            color: isCustom
+                                ? colorScheme.primary.withValues(alpha: 0.55)
+                                : colorScheme.outlineVariant
+                                    .withValues(alpha: 0.45),
+                          ),
                         ),
-                      )
-                      .toList(),
-                ),
-              ],
+                        clipBehavior: Clip.antiAlias,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.only(left: 10),
+                                child: Text(
+                                  '.$ext',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: isCustom
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color:
+                                        isCustom ? colorScheme.primary : null,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Tooltip(
+                              message: 'Remove .$ext',
+                              child: InkWell(
+                                onTap: () => settings.removeExtension(ext),
+                                child: SizedBox(
+                                  width: 28,
+                                  height: 34,
+                                  child: Icon(
+                                    Icons.close,
+                                    size: 14,
+                                    color: isCustom
+                                        ? colorScheme.primary
+                                        : colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
 
-              // 5. About
+              // 6. About
               const Divider(height: 36),
               const _SectionHeader(
                 icon: Icons.info_outline,
@@ -778,7 +1385,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ?.copyWith(fontWeight: FontWeight.w700),
                                 ),
                                 Text(
-                                  'Version 1.0.0 - com.yin.svplayer',
+                                  'Version 2.0.0 - com.yin.svplayer',
                                   style: Theme.of(context)
                                       .textTheme
                                       .bodySmall
@@ -925,6 +1532,234 @@ class _DualFieldDialogState extends State<_DualFieldDialog> {
         FilledButton(
           onPressed: _submit,
           child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
+class _WebDavServerDialog extends StatefulWidget {
+  const _WebDavServerDialog({
+    this.existing,
+    this.initialPassword = '',
+  });
+
+  final WebDavServer? existing;
+  final String initialPassword;
+
+  @override
+  State<_WebDavServerDialog> createState() => _WebDavServerDialogState();
+}
+
+class _WebDavServerDialogState extends State<_WebDavServerDialog> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _urlController;
+  late final TextEditingController _userController;
+  late final TextEditingController _passController;
+  late bool _allowSelfSigned;
+  late bool _indexSubfolders;
+  late bool _fetchRemoteThumbnails;
+  bool _obscurePassword = true;
+  bool _testing = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.existing?.name ?? '');
+    _urlController = TextEditingController(text: widget.existing?.url ?? '');
+    _userController =
+        TextEditingController(text: widget.existing?.username ?? '');
+    _passController = TextEditingController(text: widget.initialPassword);
+    _allowSelfSigned = widget.existing?.allowSelfSigned ?? false;
+    _indexSubfolders = widget.existing?.indexSubfolders ?? false;
+    _fetchRemoteThumbnails = widget.existing?.fetchRemoteThumbnails ?? false;
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _urlController.dispose();
+    _userController.dispose();
+    _passController.dispose();
+    super.dispose();
+  }
+
+  WebDavServer? _buildCandidate() {
+    final rawUrl = _urlController.text.trim();
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      setState(() => _error = 'Enter a valid http:// or https:// URL');
+      return null;
+    }
+    final name = _nameController.text.trim().isEmpty
+        ? uri.host
+        : _nameController.text.trim();
+    final id = widget.existing?.id ??
+        'webdav.${DateTime.now().microsecondsSinceEpoch}';
+    return WebDavServer(
+      id: id,
+      name: name,
+      url: rawUrl,
+      username: _userController.text.trim(),
+      allowSelfSigned: _allowSelfSigned,
+      indexSubfolders: _indexSubfolders,
+      fetchRemoteThumbnails: _fetchRemoteThumbnails,
+    );
+  }
+
+  Future<void> _runTest() async {
+    final candidate = _buildCandidate();
+    if (candidate == null) return;
+    setState(() {
+      _testing = true;
+      _error = null;
+    });
+    try {
+      await WebDavService.testConnection(
+        candidate,
+        password: _passController.text,
+      );
+      if (!mounted) return;
+      FloatingPill.show(context, 'Connection succeeded');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '$e');
+    } finally {
+      if (mounted) {
+        setState(() => _testing = false);
+      }
+    }
+  }
+
+  void _save() {
+    final candidate = _buildCandidate();
+    if (candidate == null) return;
+    Navigator.of(context).pop((
+      server: candidate,
+      password: _passController.text,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(
+        widget.existing == null ? 'Add WebDAV Server' : 'Edit WebDAV Server',
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _nameController,
+              decoration: const InputDecoration(
+                labelText: 'Name',
+                hintText: 'Home NAS / Router WebDAV',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              textInputAction: TextInputAction.next,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _urlController,
+              decoration: const InputDecoration(
+                labelText: 'Server URL',
+                hintText: 'https://nas.local:5006/dav',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.next,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _userController,
+              decoration: const InputDecoration(
+                labelText: 'Username (optional)',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              textInputAction: TextInputAction.next,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _passController,
+              obscureText: _obscurePassword,
+              decoration: InputDecoration(
+                labelText: 'Password (optional)',
+                border: const OutlineInputBorder(),
+                isDense: true,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscurePassword
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  onPressed: () =>
+                      setState(() => _obscurePassword = !_obscurePassword),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: _allowSelfSigned,
+              onChanged: (v) => setState(() => _allowSelfSigned = v ?? false),
+              title: const Text('Allow self-signed HTTPS certificate'),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: _indexSubfolders,
+              onChanged: (v) => setState(() => _indexSubfolders = v ?? false),
+              title: const Text('Index subfolders'),
+              subtitle: const Text(
+                'Scan subdirectories and show folders in All Folders (cached locally)',
+                style: TextStyle(fontSize: 11),
+              ),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              value: _fetchRemoteThumbnails,
+              onChanged: (v) =>
+                  setState(() => _fetchRemoteThumbnails = v ?? false),
+              title: const Text('Fetch remote thumbnails'),
+              subtitle: const Text(
+                'Load preview frames over HTTP on demand (LAN recommended)',
+                style: TextStyle(fontSize: 11),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.error,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _testing ? null : _runTest,
+          child: Text(_testing ? 'Testing...' : 'Test'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _save,
+          child: const Text('Save'),
         ),
       ],
     );

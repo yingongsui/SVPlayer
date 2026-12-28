@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
@@ -18,6 +19,7 @@ import '../services/app_settings.dart';
 import '../services/device_control_service.dart';
 import '../services/script_io_service.dart';
 import '../services/thumbnail_service.dart';
+import '../services/webdav_service.dart';
 import 'floating_pill.dart';
 import 'sv_menu_sheet.dart';
 
@@ -32,6 +34,9 @@ class SvPlayerView extends StatefulWidget {
     required this.onToggleFullscreen,
     required this.onClose,
     this.onAspectRatioChanged,
+    this.onPrevious,
+    this.onNext,
+    this.onCompleted,
     this.inlineMode = false,
   });
 
@@ -41,6 +46,9 @@ class SvPlayerView extends StatefulWidget {
   final VoidCallback onToggleFullscreen;
   final VoidCallback onClose;
   final ValueChanged<double>? onAspectRatioChanged;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
+  final VoidCallback? onCompleted;
   final bool inlineMode;
 
   @override
@@ -70,10 +78,19 @@ class SvPlayerViewState extends State<SvPlayerView>
 
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   final List<File> _tempSubtitleFiles = [];
+  static const int _hwHealthyChecksToStop = 5;
+
   Timer? _syncTimer;
   Timer? _saveProgressTimer;
   Timer? _batteryTimer;
   Timer? _thumbnailTimer;
+  Timer? _hwHealthTimer;
+  DateTime? _lastSeekTime;
+  int _hwDesyncStrikes = 0;
+  int _hwHealthyChecks = 0;
+  bool _noCorrectPtsForActiveMedia = false;
+  bool _swFallbackForActiveMedia = false;
+  bool _manualDesyncHintShown = false;
   bool _thumbnailCaptured = false;
 
   bool _webReady = false;
@@ -83,16 +100,20 @@ class SvPlayerViewState extends State<SvPlayerView>
   bool _isPortrait = true;
   bool _appInForeground = true;
   bool _resumedApplied = false;
-  double? _dragPositionMs;
   int _loadGeneration = 0;
   int _hostLoadGeneration = 0;
   Duration? _pendingResumePosition;
+  final ValueNotifier<Duration> _positionNotifier =
+      ValueNotifier<Duration>(Duration.zero);
+  final ValueNotifier<double?> _dragPositionNotifier =
+      ValueNotifier<double?>(null);
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   double _rate = 1.0;
 
   late HwdecMode _hwdecMode;
   String _hwdecCurrent = '';
+  String _currentAo = '';
   String _videoCodec = '';
   String _audioCodec = '';
   int? _videoWidth;
@@ -117,7 +138,7 @@ class SvPlayerViewState extends State<SvPlayerView>
 
     _player = Player(
       configuration: const PlayerConfiguration(
-        logLevel: MPVLogLevel.warn,
+        logLevel: MPVLogLevel.error,
       ),
     );
     _controller = VideoController(
@@ -187,6 +208,11 @@ class SvPlayerViewState extends State<SvPlayerView>
 
     _activePath = nextItem.path;
     _resumedApplied = false;
+    _hwDesyncStrikes = 0;
+    _hwHealthyChecks = 0;
+    _noCorrectPtsForActiveMedia = false;
+    _swFallbackForActiveMedia = false;
+    _manualDesyncHintShown = false;
     _pendingResumePosition = widget.settings.getPlaybackPosition(_activePath);
     _thumbnailTimer?.cancel();
     _thumbnailCaptured = false;
@@ -198,6 +224,7 @@ class SvPlayerViewState extends State<SvPlayerView>
         _videoWidth = null;
         _videoHeight = null;
         _hwdecCurrent = '';
+        _currentAo = '';
         _videoCodec = '';
         _audioCodec = '';
         _subtitleTracks = const [];
@@ -262,6 +289,7 @@ class SvPlayerViewState extends State<SvPlayerView>
     _pendingResumePosition = null;
     if (resumeAt.inMilliseconds < duration.inMilliseconds - 4000) {
       await _player.seek(resumeAt);
+      _startHwHealthMonitor(afterSeek: true);
       if (!mounted || gen != _loadGeneration || _activePath != targetPath) {
         return;
       }
@@ -274,6 +302,7 @@ class SvPlayerViewState extends State<SvPlayerView>
           widget.settings.clearPlaybackPosition(targetPath);
           if (mounted && _activePath == targetPath) {
             _player.seek(Duration.zero);
+            _startHwHealthMonitor(afterSeek: true);
           }
         },
       );
@@ -311,8 +340,17 @@ class SvPlayerViewState extends State<SvPlayerView>
 
   void _scheduleFallbackThumbnailCapture() {
     if (_thumbnailCaptured) return;
+    final item = widget.mediaItem;
     final targetPath = _activePath;
-    if (ThumbnailService.instance.getCached(targetPath) != null) {
+    final fingerprint = item.isRemote
+        ? ThumbnailService.remoteCacheKey(
+            url: targetPath,
+            sizeBytes: item.sizeBytes,
+            modifiedAt: item.modifiedAt,
+          )
+        : null;
+    final cacheKey = fingerprint ?? targetPath;
+    if (ThumbnailService.instance.getCached(cacheKey) != null) {
       _thumbnailCaptured = true;
       return;
     }
@@ -324,7 +362,11 @@ class SvPlayerViewState extends State<SvPlayerView>
         final shot = await _player.screenshot(format: 'image/jpeg');
         if (shot != null && shot.isNotEmpty && mounted && _activePath == targetPath) {
           _thumbnailCaptured = true;
-          await ThumbnailService.instance.save(targetPath, shot);
+          await ThumbnailService.instance.save(
+            targetPath,
+            shot,
+            fingerprint: fingerprint,
+          );
         }
       } catch (_) {
         // Ignore unsupported screenshot states silently.
@@ -333,6 +375,31 @@ class SvPlayerViewState extends State<SvPlayerView>
   }
 
   void _bindPlayerStreams() {
+    _subscriptions.add(
+      _player.stream.error.listen((error) {
+        debugPrint('[SVPlayer mpv error] $error');
+        if (!mounted) return;
+        FloatingPill.show(
+          context,
+          'Playback error: $error',
+          duration: const Duration(seconds: 4),
+        );
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.log.listen((log) {
+        if (log.level == 'error' || log.level == 'fatal') {
+          debugPrint('[mpv ${log.level}] ${log.prefix}: ${log.text}');
+        }
+      }),
+    );
+    _subscriptions.add(
+      _player.stream.completed.listen((completed) {
+        if (!mounted || !completed) return;
+        widget.settings.clearPlaybackPosition(_activePath);
+        widget.onCompleted?.call();
+      }),
+    );
     _subscriptions.add(
       _player.stream.playing.listen((playing) {
         if (!mounted) return;
@@ -348,13 +415,21 @@ class SvPlayerViewState extends State<SvPlayerView>
     _subscriptions.add(
       _player.stream.position.listen((position) {
         if (!mounted) return;
-        final deltaMs = (position.inMilliseconds - _position.inMilliseconds).abs();
-        if (!_controlsVisible ||
-            (position.inSeconds == _position.inSeconds && deltaMs < 120)) {
-          _position = position;
+        // Ignore tiny backwards PTS oscillations (< 400ms) during active
+        // playback so the displayed second and slider do not flicker.
+        final deltaMs = position.inMilliseconds - _position.inMilliseconds;
+        if (_playing && deltaMs < 0 && deltaMs > -400) {
           return;
         }
-        setState(() => _position = position);
+        _position = position;
+        if (!_controlsVisible || _dragPositionNotifier.value != null) {
+          return;
+        }
+        final prev = _positionNotifier.value;
+        if (position.inSeconds != prev.inSeconds ||
+            (position.inMilliseconds - prev.inMilliseconds).abs() >= 250) {
+          _positionNotifier.value = position;
+        }
       }),
     );
     _subscriptions.add(
@@ -418,6 +493,10 @@ class SvPlayerViewState extends State<SvPlayerView>
         setState(() => _hwdecCurrent = value);
         _pushStateToJs();
       });
+      platform.observeProperty('current-ao', (value) async {
+        if (!mounted) return;
+        setState(() => _currentAo = value);
+      });
       platform.observeProperty('video-codec', (value) async {
         if (!mounted) return;
         setState(() => _videoCodec = value);
@@ -445,27 +524,215 @@ class SvPlayerViewState extends State<SvPlayerView>
         _refreshBatteryState();
       }
     });
+    _startHwHealthMonitor();
+  }
+
+  void _stopHwHealthMonitor() {
+    _hwHealthTimer?.cancel();
+    _hwHealthTimer = null;
+  }
+
+  void _startHwHealthMonitor({bool afterSeek = false}) {
+    _stopHwHealthMonitor();
+    if (_swFallbackForActiveMedia ||
+        _hwdecMode == HwdecMode.software ||
+        (_noCorrectPtsForActiveMedia && _manualDesyncHintShown)) {
+      return;
+    }
+    _hwDesyncStrikes = 0;
+    _hwHealthyChecks = 0;
+    if (afterSeek) {
+      _lastSeekTime = DateTime.now();
+    }
+    _hwHealthTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
+      _checkHwdecSyncHealth();
+    });
+  }
+
+  Future<void> _checkHwdecSyncHealth() async {
+    final plat = _player.platform;
+    if (!mounted ||
+        !_appInForeground ||
+        !_playing ||
+        _swFallbackForActiveMedia ||
+        _hwdecMode == HwdecMode.software ||
+        plat is! NativePlayer) {
+      return;
+    }
+    if (_position.inSeconds < 1) return;
+    if (_lastSeekTime != null &&
+        DateTime.now().difference(_lastSeekTime!).inMilliseconds < 1500) {
+      return;
+    }
+
+    try {
+      final vals = await Future.wait([
+        plat.getProperty('hwdec-current'),
+        plat.getProperty('avsync'),
+        plat.getProperty('container-fps'),
+        plat.getProperty('estimated-vf-fps'),
+      ]);
+      if (!mounted || _swFallbackForActiveMedia) return;
+      final hwCurrent = vals[0].trim();
+      if (!HwdecMode.isHardwareActive(hwCurrent)) {
+        _hwDesyncStrikes = 0;
+        _hwHealthyChecks++;
+        if (_hwHealthyChecks >= _hwHealthyChecksToStop) {
+          _stopHwHealthMonitor();
+        }
+        return;
+      }
+
+      final avsync = double.tryParse(vals[1]);
+      final cfps = double.tryParse(vals[2]);
+      final vfps = double.tryParse(vals[3]);
+      if (avsync == null || !avsync.isFinite) return;
+
+      final absSync = avsync.abs();
+      // At speeds up to 2x, check both A/V sync drift and dropped decode FPS.
+      // Above 2x, fast-forward can legitimately exceed GPU/SoC display rate, so
+      // check sustained A/V sync drift only.
+      final fpsDropped = _rate <= 2.0 &&
+          cfps != null &&
+          vfps != null &&
+          cfps.isFinite &&
+          vfps.isFinite &&
+          cfps >= 15 &&
+          vfps > 0 &&
+          vfps < cfps * 0.72;
+      final severeDesync = _rate <= 2.0
+          ? (absSync > 0.4 && (fpsDropped || absSync > 1.0))
+          : (absSync > 0.6);
+
+      if (!severeDesync) {
+        _hwDesyncStrikes = 0;
+        _hwHealthyChecks++;
+        if (_hwHealthyChecks >= _hwHealthyChecksToStop) {
+          // Confirmed healthy playback: stop polling until next seek/video.
+          _stopHwHealthMonitor();
+        }
+        return;
+      }
+
+      _hwHealthyChecks = 0;
+      _hwDesyncStrikes++;
+      if (_hwDesyncStrikes < 2) return;
+      _hwDesyncStrikes = 0;
+
+      // Stage 1: Fix non-monotonic B-frame PTS ordering emitted by MediaCodec
+      // while keeping full hardware decoding (low CPU, full framerate).
+      if (!_noCorrectPtsForActiveMedia) {
+        _noCorrectPtsForActiveMedia = true;
+        await plat.setProperty('correct-pts', 'no');
+        final pos = _player.state.position;
+        if (pos.inSeconds > 0) {
+          await _player.seek(pos);
+        }
+        _lastSeekTime = DateTime.now();
+        if (!mounted) return;
+        setState(() {});
+        FloatingPill.show(
+          context,
+          'HW timing adjusted (correct-pts=no)',
+          duration: const Duration(seconds: 3),
+        );
+        return;
+      }
+
+      // Stage 2: If HW still desyncs even with correct-pts=no, fall back to SW
+      // (in Auto mode at <= 2x) or advise switching modes (when manually locked).
+      if (_hwdecMode == HwdecMode.autoSafe && _rate <= 2.0) {
+        _swFallbackForActiveMedia = true;
+        await plat.setProperty('correct-pts', 'yes');
+        await plat.setProperty('hwdec', HwdecMode.software.mpvValue);
+        _stopHwHealthMonitor();
+        if (!mounted) return;
+        FloatingPill.show(
+          context,
+          'Switched to SW decoding (hwdec=no)',
+          duration: const Duration(seconds: 3),
+        );
+      } else if (!_manualDesyncHintShown) {
+        _manualDesyncHintShown = true;
+        _stopHwHealthMonitor();
+        FloatingPill.show(
+          context,
+          'HW desync persists. Switch to Auto or SW.',
+          duration: const Duration(seconds: 3),
+        );
+      }
+    } catch (_) {
+      // Ignore transient property-read failures during state transitions.
+    }
   }
 
   Future<void> _openMedia(MediaItem item, {int? generation}) async {
     final gen = generation ?? _loadGeneration;
     final platform = _player.platform;
     if (platform is NativePlayer) {
-      await platform.setProperty('hwdec', _hwdecMode.mpvValue);
-      await platform.setProperty('sub-auto', 'fuzzy');
-      await platform.setProperty('sub-file-paths', p.dirname(item.path));
+      // Prefer AudioTrack over deprecated OpenSL ES (which media_kit defaults to
+      // on Android) for tighter A/V clock sync on high-bitrate hwdec streams.
+      await platform.setProperty('ao', 'audiotrack,opensles');
+      await platform.setProperty('video-sync', 'audio');
+      await platform.setProperty('framedrop', 'vo');
+      await platform.setProperty('autosync', '30');
+      await platform.setProperty('hr-seek-framedrop', 'yes');
+      await platform.setProperty('cache-on-disk', 'no');
+      await platform.setProperty(
+        'correct-pts',
+        _noCorrectPtsForActiveMedia ? 'no' : 'yes',
+      );
+      await platform.setProperty(
+        'hwdec',
+        _swFallbackForActiveMedia ? HwdecMode.software.mpvValue : _hwdecMode.mpvValue,
+      );
+      // Android libmpv (mbedtls) does not ship with a system CA bundle path,
+      // so forcing tls-verify=yes fails even on valid public HTTPS certificates.
+      await platform.setProperty('tls-verify', 'no');
+      if (item.isRemote) {
+        final headerList = item.httpHeaders.entries
+            .map((e) => '${e.key}: ${e.value}')
+            .join(',');
+        await platform.setProperty('http-header-fields', headerList);
+        await platform.setProperty('sub-auto', 'no');
+        await platform.setProperty('sub-file-paths', '');
+        await platform.setProperty(
+          'user-agent',
+          'SVPlayer/1.1 (Android; libmpv)',
+        );
+      } else {
+        await platform.setProperty('http-header-fields', '');
+        await platform.setProperty('sub-auto', 'fuzzy');
+        await platform.setProperty('sub-file-paths', p.dirname(item.path));
+      }
     }
     if (!mounted || gen != _loadGeneration || _activePath != item.path) return;
-    await _player.open(Media(item.path));
+    debugPrint(
+      '[SVPlayer] opening ${item.isRemote ? "remote" : "local"}: ${item.path} '
+      '(headers=${item.httpHeaders.keys.toList()})',
+    );
+    await _player.open(
+      Media(
+        item.path,
+        httpHeaders: item.httpHeaders.isEmpty ? null : item.httpHeaders,
+      ),
+    );
+    _startHwHealthMonitor();
   }
 
   Future<void> _switchHwdecMode(HwdecMode mode) async {
+    _hwDesyncStrikes = 0;
+    _noCorrectPtsForActiveMedia = false;
+    _swFallbackForActiveMedia = false;
+    _manualDesyncHintShown = false;
     setState(() => _hwdecMode = mode);
     await widget.settings.setHwdecMode(mode);
     final platform = _player.platform;
     if (platform is NativePlayer) {
+      await platform.setProperty('correct-pts', 'yes');
       await platform.setProperty('hwdec', mode.mpvValue);
     }
+    _startHwHealthMonitor();
     if (!mounted) return;
     FloatingPill.show(
       context,
@@ -813,6 +1080,7 @@ class SvPlayerViewState extends State<SvPlayerView>
             _controlsVisible = !_controlsVisible;
             if (_controlsVisible) {
               _position = _player.state.position;
+              _positionNotifier.value = _position;
             }
           });
         }
@@ -838,6 +1106,7 @@ class SvPlayerViewState extends State<SvPlayerView>
             ? rawSeconds.clamp(0.0, maxSec)
             : (rawSeconds < 0 ? 0.0 : rawSeconds);
         await _player.seek(Duration(milliseconds: (clampedSec * 1000).round()));
+        _startHwHealthMonitor(afterSeek: true);
       case 'setSpeed':
         final rawRate = (data['rate'] as num?)?.toDouble();
         if (rawRate == null || !rawRate.isFinite) return;
@@ -897,10 +1166,79 @@ class SvPlayerViewState extends State<SvPlayerView>
     }
   }
 
+  Future<File> _remoteSiblingCacheFile(String mediaUrl, String safeExt) async {
+    final cacheRoot = await getApplicationCacheDirectory();
+    final dir = Directory(p.join(cacheRoot.path, 'sv_remote_danmaku'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final encoded = base64Url
+        .encode(utf8.encode(mediaUrl))
+        .replaceAll('=', '');
+    final key = encoded.length > 120
+        ? '${encoded.substring(0, 60)}_${encoded.hashCode.toRadixString(16)}_${mediaUrl.length}'
+        : encoded;
+    return File(p.join(dir.path, '$key.$safeExt'));
+  }
+
+  String? _remoteSiblingUrl(String mediaUrl, String safeExt) {
+    final uri = Uri.tryParse(mediaUrl);
+    if (uri == null || uri.pathSegments.isEmpty) return null;
+    final segs = List<String>.from(uri.pathSegments);
+    final last = segs.last;
+    final dot = last.lastIndexOf('.');
+    final stem = dot > 0 ? last.substring(0, dot) : last;
+    segs[segs.length - 1] = '$stem.$safeExt';
+    return uri.replace(pathSegments: segs).toString();
+  }
+
   Future<Map<String, String>?> _findSiblingTextFile(
     List<String> extensions,
   ) async {
     try {
+      if (widget.mediaItem.isRemote) {
+        // 1. Check app-private cache for previously downloaded danmaku.
+        for (final ext in extensions) {
+          final safeExt =
+              ext.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+          if (!_allowedSiblingExtensions.contains(safeExt)) continue;
+          final cached = await _remoteSiblingCacheFile(_activePath, safeExt);
+          if (await cached.exists()) {
+            final len = await cached.length();
+            if (len > 0 && len <= _maxSiblingFileBytes) {
+              final content = await cached.readAsString();
+              if (content.trim().isNotEmpty) {
+                return {
+                  'fileName': '${p.basenameWithoutExtension(widget.mediaItem.name)}.$safeExt',
+                  'content': content,
+                };
+              }
+            }
+          }
+        }
+        // 2. Try loading sibling file directly from the WebDAV server.
+        for (final ext in extensions) {
+          final safeExt =
+              ext.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+          if (!_allowedSiblingExtensions.contains(safeExt)) continue;
+          final url = _remoteSiblingUrl(_activePath, safeExt);
+          if (url == null) continue;
+          final content = await WebDavService.readTextFile(
+            url: url,
+            headers: widget.mediaItem.httpHeaders,
+            allowSelfSigned: widget.mediaItem.allowSelfSignedTls,
+            maxBytes: _maxSiblingFileBytes,
+          );
+          if (content != null && content.trim().isNotEmpty) {
+            return {
+              'fileName': '${p.basenameWithoutExtension(widget.mediaItem.name)}.$safeExt',
+              'content': content,
+            };
+          }
+        }
+        return null;
+      }
+
       final dir = p.dirname(_activePath);
       final stem = p.basenameWithoutExtension(_activePath);
       final activeLower = p.normalize(_activePath).toLowerCase();
@@ -944,6 +1282,16 @@ class SvPlayerViewState extends State<SvPlayerView>
       }
       if (utf8.encode(content).length > _maxSiblingFileBytes) {
         return {'saved': false, 'error': 'Content exceeds maximum size limit'};
+      }
+      if (widget.mediaItem.isRemote) {
+        final cacheFile = await _remoteSiblingCacheFile(_activePath, safeExt);
+        await cacheFile.writeAsString(content);
+        final displayStem = p.basenameWithoutExtension(widget.mediaItem.name);
+        return {
+          'saved': true,
+          'fileName': '$displayStem.$safeExt (cached)',
+          'path': cacheFile.path,
+        };
       }
       final dir = p.dirname(_activePath);
       final stem = p.basenameWithoutExtension(_activePath);
@@ -1020,10 +1368,13 @@ class SvPlayerViewState extends State<SvPlayerView>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _positionNotifier.dispose();
+    _dragPositionNotifier.dispose();
     _syncTimer?.cancel();
     _saveProgressTimer?.cancel();
     _batteryTimer?.cancel();
     _thumbnailTimer?.cancel();
+    _hwHealthTimer?.cancel();
     _persistPlaybackProgress();
     for (final sub in _subscriptions) {
       sub.cancel();
@@ -1052,14 +1403,61 @@ class SvPlayerViewState extends State<SvPlayerView>
     );
   }
 
+  String _formatDecodeParams() {
+    final parts = <String>[];
+    final codecParts = <String>[
+      if (_videoCodec.trim().isNotEmpty) _videoCodec.trim(),
+      if (_audioCodec.trim().isNotEmpty) _audioCodec.trim(),
+    ];
+    if (codecParts.isNotEmpty) {
+      parts.add(codecParts.join('/'));
+    }
+    if (_currentAo.trim().isNotEmpty) {
+      parts.add(_currentAo.trim());
+    }
+    parts.add(_noCorrectPtsForActiveMedia ? 'no-pts' : 'pts');
+    return parts.join(' · ');
+  }
+
+  Widget _buildDecodeParamsBadge() {
+    final text = _formatDecodeParams();
+    final isAdjusted = _noCorrectPtsForActiveMedia;
+    return Flexible(
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+          decoration: BoxDecoration(
+            color: isAdjusted
+                ? const Color(0xFF1E90FF).withValues(alpha: 0.26)
+                : Colors.white12,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: isAdjusted
+                  ? const Color(0xFF1E90FF).withValues(alpha: 0.55)
+                  : Colors.white24,
+              width: 0.6,
+            ),
+          ),
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: isAdjusted ? const Color(0xFF93C5FD) : Colors.white70,
+              fontSize: 10,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final hwActive = HwdecMode.isHardwareActive(_hwdecCurrent);
     final durationMs = _duration.inMilliseconds.toDouble();
-    final positionMs = _position.inMilliseconds.toDouble().clamp(
-          0.0,
-          durationMs > 0 ? durationMs : 1.0,
-        );
 
     return ColoredBox(
       color: Colors.black,
@@ -1073,6 +1471,7 @@ class SvPlayerViewState extends State<SvPlayerView>
                 _controlsVisible = !_controlsVisible;
                 if (_controlsVisible) {
                   _position = _player.state.position;
+                  _positionNotifier.value = _position;
                 }
               });
               _pushStateToJs();
@@ -1220,32 +1619,62 @@ class SvPlayerViewState extends State<SvPlayerView>
                     ),
                     SizedBox(
                       height: widget.inlineMode && !widget.isFullscreen ? 26 : 34,
-                      child: Slider(
-                        value: durationMs > 0
-                            ? (_dragPositionMs ?? positionMs).clamp(0.0, durationMs)
-                            : 0,
-                        max: durationMs > 0 ? durationMs : 1,
-                        onChangeStart: durationMs > 0
-                            ? (value) => setState(() => _dragPositionMs = value)
-                            : null,
-                        onChanged: durationMs > 0
-                            ? (value) => setState(() => _dragPositionMs = value)
-                            : null,
-                        onChangeEnd: durationMs > 0
-                            ? (value) {
-                                setState(() {
-                                  _dragPositionMs = null;
-                                  _position = Duration(milliseconds: value.round());
-                                });
-                                _player.seek(
-                                  Duration(milliseconds: value.round()),
+                      child: RepaintBoundary(
+                        child: ValueListenableBuilder<double?>(
+                          valueListenable: _dragPositionNotifier,
+                          builder: (_, dragMs, _) {
+                            return ValueListenableBuilder<Duration>(
+                              valueListenable: _positionNotifier,
+                              builder: (_, pos, _) {
+                                final liveMs = pos.inMilliseconds
+                                    .toDouble()
+                                    .clamp(0.0, durationMs > 0 ? durationMs : 1.0);
+                                return Slider(
+                                  value: durationMs > 0
+                                      ? (dragMs ?? liveMs).clamp(0.0, durationMs)
+                                      : 0,
+                                  max: durationMs > 0 ? durationMs : 1,
+                                  onChangeStart: durationMs > 0
+                                      ? (value) =>
+                                          _dragPositionNotifier.value = value
+                                      : null,
+                                  onChanged: durationMs > 0
+                                      ? (value) =>
+                                          _dragPositionNotifier.value = value
+                                      : null,
+                                  onChangeEnd: durationMs > 0
+                                      ? (value) {
+                                          final target = Duration(
+                                            milliseconds: value.round(),
+                                          );
+                                          _position = target;
+                                          _positionNotifier.value = target;
+                                          _dragPositionNotifier.value = null;
+                                          _player.seek(target);
+                                          _startHwHealthMonitor(
+                                            afterSeek: true,
+                                          );
+                                        }
+                                      : null,
                                 );
-                              }
-                            : null,
+                              },
+                            );
+                          },
+                        ),
                       ),
                     ),
                     Row(
                       children: [
+                        if (widget.onPrevious != null)
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Previous video',
+                            onPressed: widget.onPrevious,
+                            icon: const Icon(
+                              Icons.skip_previous,
+                              color: Colors.white,
+                            ),
+                          ),
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           onPressed: _player.playOrPause,
@@ -1254,21 +1683,55 @@ class SvPlayerViewState extends State<SvPlayerView>
                             color: Colors.white,
                           ),
                         ),
-                        Text(
-                          '${_formatDuration(_position)} / ${_formatDuration(_duration)}',
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 12,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                        if (widget.onNext != null)
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            tooltip: 'Next video',
+                            onPressed: widget.onNext,
+                            icon: const Icon(
+                              Icons.skip_next,
+                              color: Colors.white,
+                            ),
+                          ),
+                        RepaintBoundary(
+                          child: ValueListenableBuilder<double?>(
+                            valueListenable: _dragPositionNotifier,
+                            builder: (_, dragMs, _) {
+                              return ValueListenableBuilder<Duration>(
+                                valueListenable: _positionNotifier,
+                                builder: (_, pos, _) {
+                                  final shown = dragMs != null
+                                      ? Duration(milliseconds: dragMs.round())
+                                      : pos;
+                                  return Text(
+                                    '${_formatDuration(shown)} / ${_formatDuration(_duration)}',
+                                    style: const TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 12,
+                                      fontFeatures: [FontFeature.tabularFigures()],
+                                    ),
+                                  );
+                                },
+                              );
+                            },
                           ),
                         ),
-                        const Spacer(),
-                        Text(
-                          '${_rate.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}x',
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 12,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              _buildDecodeParamsBadge(),
+                              const SizedBox(width: 8),
+                              Text(
+                                '${_rate.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}x',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                         IconButton(
