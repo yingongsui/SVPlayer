@@ -902,29 +902,29 @@ class _SettingsPageState extends State<SettingsPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              mode.mpvValue,
+                              mode.shortTitle,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 10,
+                                fontSize: 14,
                                 fontWeight: FontWeight.w700,
-                                color: selected
-                                    ? colorScheme.primary
-                                    : colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              mode.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
                                 color: selected ? colorScheme.primary : null,
                               ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 2),
+                            Text(
+                              mode.decoderSubtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: selected
+                                    ? colorScheme.primary.withValues(alpha: 0.85)
+                                    : colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
                             Expanded(
                               child: Text(
                                 mode.description,
@@ -944,6 +944,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   );
                 },
               ),
+              const SizedBox(height: 12),
+              _buildCustomDecodeParamsSection(settings, colorScheme),
 
               // 4. JS Scripts
               const Divider(height: 36),
@@ -1385,7 +1387,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ?.copyWith(fontWeight: FontWeight.w700),
                                 ),
                                 Text(
-                                  'Version 2.0.0 - com.yin.svplayer',
+                                  'Version 2.1.0 - com.yin.svplayer',
                                   style: Theme.of(context)
                                       .textTheme
                                       .bodySmall
@@ -1415,6 +1417,301 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         );
       },
+    );
+  }
+  Widget _buildCustomDecodeParamsSection(
+    AppSettings settings,
+    ColorScheme colorScheme,
+  ) {
+    final enabled = settings.customDecodeParamsEnabled;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          margin: EdgeInsets.zero,
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: enabled
+                  ? colorScheme.primary.withValues(alpha: 0.45)
+                  : colorScheme.outlineVariant.withValues(alpha: 0.4),
+            ),
+          ),
+          color: enabled
+              ? colorScheme.primary.withValues(alpha: 0.08)
+              : colorScheme.surfaceContainerHighest.withValues(alpha: 0.35),
+          child: SwitchListTile(
+            secondary: Icon(
+              Icons.tune,
+              color:
+                  enabled ? colorScheme.primary : colorScheme.onSurfaceVariant,
+            ),
+            title: const Text(
+              'Custom Decode Parameters',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: const Text(
+              'Off uses automatic defaults; on unlocks manual libmpv tuning',
+            ),
+            value: enabled,
+            onChanged: settings.setCustomDecodeParamsEnabled,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Opacity(
+          opacity: enabled ? 1.0 : 0.45,
+          child: IgnorePointer(
+            ignoring: !enabled,
+            child: GridView(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 210,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                mainAxisExtent: 108,
+              ),
+              children: [
+                _DecodeSwitchCard(
+                  title: 'correct-pts',
+                  description:
+                      'Container timestamps; turn off to fix HW B-frame desync.',
+                  value: settings.decodeCorrectPts,
+                  enabled: enabled,
+                  onChanged: settings.setDecodeCorrectPts,
+                ),
+                _DecodeSwitchCard(
+                  title: 'hr-seek-framedrop',
+                  description: 'Drop frames for faster exact seeks.',
+                  value: settings.decodeHrSeekFramedrop,
+                  enabled: enabled,
+                  onChanged: settings.setDecodeHrSeekFramedrop,
+                ),
+                _DecodeSwitchCard(
+                  title: 'Auto Recovery',
+                  description:
+                      'Auto-adjust correct-pts or fall back to SW on desync.',
+                  value: settings.decodeAutoSyncRecovery,
+                  enabled: enabled,
+                  onChanged: settings.setDecodeAutoSyncRecovery,
+                ),
+                _DecodeChipCard(
+                  title: 'Audio Output (ao)',
+                  selectedValue: settings.decodeAudioOutput,
+                  enabled: enabled,
+                  options: const [
+                    (value: 'audiotrack,opensles', label: 'AudioTrack'),
+                    (value: 'opensles', label: 'OpenSL ES'),
+                  ],
+                  onSelected: settings.setDecodeAudioOutput,
+                ),
+                _DecodeChipCard(
+                  title: 'Video Sync',
+                  selectedValue: settings.decodeVideoSync,
+                  enabled: enabled,
+                  options: const [
+                    (value: 'audio', label: 'audio'),
+                    (value: 'display-resample', label: 'display-resample'),
+                  ],
+                  onSelected: settings.setDecodeVideoSync,
+                ),
+                _DecodeChipCard(
+                  title: 'Frame Drop',
+                  selectedValue: settings.decodeFramedrop,
+                  enabled: enabled,
+                  options: const [
+                    (value: 'vo', label: 'vo'),
+                    (value: 'no', label: 'no'),
+                    (value: 'decoder+vo', label: 'decoder+vo'),
+                  ],
+                  onSelected: settings.setDecodeFramedrop,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DecodeSwitchCard extends StatelessWidget {
+  const _DecodeSwitchCard({
+    required this.title,
+    required this.description,
+    required this.value,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final String title;
+  final String description;
+  final bool value;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Material(
+      color: value
+          ? colorScheme.primary.withValues(alpha: 0.1)
+          : colorScheme.surfaceContainerHighest.withValues(alpha: 0.25),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: value
+              ? colorScheme.primary.withValues(alpha: 0.45)
+              : colorScheme.outlineVariant.withValues(alpha: 0.35),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 8, 8, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: value ? colorScheme.primary : null,
+                    ),
+                  ),
+                ),
+                Transform.scale(
+                  scale: 0.72,
+                  alignment: Alignment.centerRight,
+                  child: Switch(
+                    value: value,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onChanged: enabled ? onChanged : null,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Expanded(
+              child: Text(
+                description,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  height: 1.25,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DecodeChipCard extends StatelessWidget {
+  const _DecodeChipCard({
+    required this.title,
+    required this.selectedValue,
+    required this.enabled,
+    required this.options,
+    required this.onSelected,
+  });
+
+  final String title;
+  final String selectedValue;
+  final bool enabled;
+  final List<({String value, String label})> options;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Material(
+      color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.25),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.35),
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: SingleChildScrollView(
+                physics: const NeverScrollableScrollPhysics(),
+                child: Wrap(
+                  spacing: 5,
+                  runSpacing: 5,
+                  children: options.map((opt) {
+                    final selected = opt.value == selectedValue;
+                    return Material(
+                      color: selected
+                          ? colorScheme.primary.withValues(alpha: 0.16)
+                          : colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.4),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: BorderSide(
+                          color: selected
+                              ? colorScheme.primary.withValues(alpha: 0.7)
+                              : colorScheme.outlineVariant
+                                  .withValues(alpha: 0.35),
+                          width: selected ? 1.2 : 1.0,
+                        ),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: enabled ? () => onSelected(opt.value) : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            opt.label,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: selected
+                                  ? colorScheme.primary
+                                  : colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

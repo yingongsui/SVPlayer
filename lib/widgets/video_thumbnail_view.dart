@@ -16,6 +16,7 @@ class VideoThumbnailView extends StatefulWidget {
     this.httpHeaders,
     this.allowRemoteFetch = false,
     this.progress,
+    this.durationLabel,
   });
 
   final String videoPath;
@@ -27,6 +28,7 @@ class VideoThumbnailView extends StatefulWidget {
   final Map<String, String>? httpHeaders;
   final bool allowRemoteFetch;
   final double? progress;
+  final String? durationLabel;
 
   @override
   State<VideoThumbnailView> createState() => _VideoThumbnailViewState();
@@ -176,6 +178,28 @@ class _VideoThumbnailViewState extends State<VideoThumbnailView> {
                     fontSize: 9,
                     fontWeight: FontWeight.w700,
                     color: badgeFg,
+                  ),
+                ),
+              ),
+            ),
+          if (widget.durationLabel != null && widget.durationLabel!.isNotEmpty)
+            Positioned(
+              right: 5,
+              bottom: widget.progress != null && widget.progress! > 0 ? 7 : 5,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  widget.durationLabel!,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white,
+                    height: 1.1,
                   ),
                 ),
               ),

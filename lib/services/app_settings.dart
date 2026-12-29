@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/hwdec_mode.dart';
 import '../models/js_script.dart';
+import '../models/media_item.dart';
 import '../models/webdav_server.dart';
 import '../scripts/demo_overlay_script.dart';
 import 'script_io_service.dart';
@@ -37,6 +38,13 @@ class AppSettings extends ChangeNotifier {
   static const _keyCustomExtensions = 'custom_extensions';
   static const _keyDisabledDefaultExtensions = 'disabled_default_extensions';
   static const _keyHwdecMode = 'hwdec_mode';
+  static const _keyCustomDecodeParamsEnabled = 'custom_decode_params_enabled';
+  static const _keyDecodeCorrectPts = 'decode_correct_pts';
+  static const _keyDecodeHrSeekFramedrop = 'decode_hr_seek_framedrop';
+  static const _keyDecodeAutoSyncRecovery = 'decode_auto_sync_recovery';
+  static const _keyDecodeAudioOutput = 'decode_audio_output';
+  static const _keyDecodeVideoSync = 'decode_video_sync';
+  static const _keyDecodeFramedrop = 'decode_framedrop';
   static const _keyJsOverlayEnabled = 'js_overlay_enabled';
   static const _keyGridView = 'media_library_grid_view';
   static const _keyFolderView = 'media_library_folder_view';
@@ -47,10 +55,12 @@ class AppSettings extends ChangeNotifier {
   static const _keyDefaultScriptsSeeded = 'default_js_scripts_seeded_v1';
   static const _keyPlaybackPositions = 'playback_positions_json';
   static const _keyPlaybackDurations = 'playback_durations_json';
+  static const _keyPlaybackHistory = 'playback_history_json';
   static const _keyScriptStorage = 'js_script_storage_json';
   static const _keyWebDavServers = 'webdav_servers_json';
 
   static const int _maxSavedPositions = 200;
+  static const int maxPlaybackHistory = 30;
 
   /// Built-in common video file extensions (lowercase, without leading dot).
   static const List<String> defaultExtensions = [
@@ -80,10 +90,18 @@ class AppSettings extends ChangeNotifier {
   final Set<String> _disabledScriptIds = {};
   final Map<String, int> _playbackPositionsMs = {};
   final Map<String, int> _playbackDurationsMs = {};
+  final List<PlaybackHistoryEntry> _playbackHistory = [];
   final Map<String, dynamic> _scriptStorage = {};
   final List<WebDavServer> _webDavServers = [];
   Timer? _scriptStorageFlushTimer;
   HwdecMode _hwdecMode = HwdecMode.autoSafe;
+  bool _customDecodeParamsEnabled = false;
+  bool _decodeCorrectPts = true;
+  bool _decodeHrSeekFramedrop = true;
+  bool _decodeAutoSyncRecovery = true;
+  String _decodeAudioOutput = 'audiotrack,opensles';
+  String _decodeVideoSync = 'audio';
+  String _decodeFramedrop = 'vo';
   bool _jsOverlayEnabled = true;
   bool _isGridView = true;
   bool _isFolderView = true;
@@ -183,6 +201,30 @@ class AppSettings extends ChangeNotifier {
       }
     }
 
+    _playbackHistory.clear();
+    final historyRaw = _prefs.getString(_keyPlaybackHistory);
+    if (historyRaw != null && historyRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(historyRaw) as List<dynamic>;
+        for (final entry in decoded) {
+          Map<String, dynamic>? map;
+          if (entry is Map<String, dynamic>) {
+            map = entry;
+          } else if (entry is Map) {
+            map = Map<String, dynamic>.from(entry);
+          }
+          if (map == null) continue;
+          final parsed = PlaybackHistoryEntry.fromJson(map);
+          if (parsed.path.isNotEmpty) {
+            _playbackHistory.add(parsed);
+          }
+          if (_playbackHistory.length >= maxPlaybackHistory) break;
+        }
+      } catch (_) {
+        // Ignore corrupted playback history list.
+      }
+    }
+
     _scriptStorage.clear();
     final storeRaw = _prefs.getString(_keyScriptStorage);
     if (storeRaw != null && storeRaw.isNotEmpty) {
@@ -213,6 +255,25 @@ class AppSettings extends ChangeNotifier {
     }
 
     _hwdecMode = HwdecMode.fromMpvValue(_prefs.getString(_keyHwdecMode));
+    _customDecodeParamsEnabled =
+        _prefs.getBool(_keyCustomDecodeParamsEnabled) ?? false;
+    _decodeCorrectPts = _prefs.getBool(_keyDecodeCorrectPts) ?? true;
+    _decodeHrSeekFramedrop =
+        _prefs.getBool(_keyDecodeHrSeekFramedrop) ?? true;
+    _decodeAutoSyncRecovery =
+        _prefs.getBool(_keyDecodeAutoSyncRecovery) ?? true;
+    final savedAo = _prefs.getString(_keyDecodeAudioOutput);
+    _decodeAudioOutput = (savedAo == 'opensles')
+        ? 'opensles'
+        : 'audiotrack,opensles';
+    final savedVideoSync = _prefs.getString(_keyDecodeVideoSync);
+    _decodeVideoSync =
+        (savedVideoSync == 'display-resample') ? 'display-resample' : 'audio';
+    final savedFramedrop = _prefs.getString(_keyDecodeFramedrop);
+    _decodeFramedrop =
+        (savedFramedrop == 'no' || savedFramedrop == 'decoder+vo')
+            ? savedFramedrop!
+            : 'vo';
     _jsOverlayEnabled = _prefs.getBool(_keyJsOverlayEnabled) ?? true;
     _isGridView = _prefs.getBool(_keyGridView) ?? true;
     _isFolderView = _prefs.getBool(_keyFolderView) ?? true;
@@ -275,6 +336,27 @@ class AppSettings extends ChangeNotifier {
       };
 
   HwdecMode get hwdecMode => _hwdecMode;
+
+  bool get customDecodeParamsEnabled => _customDecodeParamsEnabled;
+  bool get decodeCorrectPts => _decodeCorrectPts;
+  bool get decodeHrSeekFramedrop => _decodeHrSeekFramedrop;
+  bool get decodeAutoSyncRecovery => _decodeAutoSyncRecovery;
+  String get decodeAudioOutput => _decodeAudioOutput;
+  String get decodeVideoSync => _decodeVideoSync;
+  String get decodeFramedrop => _decodeFramedrop;
+
+  bool get effectiveCorrectPts =>
+      _customDecodeParamsEnabled ? _decodeCorrectPts : true;
+  bool get effectiveHrSeekFramedrop =>
+      _customDecodeParamsEnabled ? _decodeHrSeekFramedrop : true;
+  bool get effectiveAutoSyncRecovery =>
+      _customDecodeParamsEnabled ? _decodeAutoSyncRecovery : true;
+  String get effectiveAudioOutput =>
+      _customDecodeParamsEnabled ? _decodeAudioOutput : 'audiotrack,opensles';
+  String get effectiveVideoSync =>
+      _customDecodeParamsEnabled ? _decodeVideoSync : 'audio';
+  String get effectiveFramedrop =>
+      _customDecodeParamsEnabled ? _decodeFramedrop : 'vo';
 
   bool get jsOverlayEnabled => _jsOverlayEnabled;
 
@@ -419,6 +501,12 @@ class AppSettings extends ChangeNotifier {
     return Duration(milliseconds: ms);
   }
 
+  Duration? getPlaybackDuration(String mediaPath) {
+    final ms = _playbackDurationsMs[mediaPath];
+    if (ms == null || ms <= 0) return null;
+    return Duration(milliseconds: ms);
+  }
+
   /// Returns saved watch progress in `0.0..1.0`, or `null` if unknown.
   double? getPlaybackProgress(String mediaPath) {
     final pos = _playbackPositionsMs[mediaPath];
@@ -475,15 +563,56 @@ class AppSettings extends ChangeNotifier {
     }
   }
 
+  List<PlaybackHistoryEntry> get playbackHistory =>
+      List.unmodifiable(_playbackHistory);
+
+  Future<void> _savePlaybackHistory() async {
+    final encoded = jsonEncode(_playbackHistory.map((e) => e.toJson()).toList());
+    await _prefs.setString(_keyPlaybackHistory, encoded);
+  }
+
+  Future<void> recordPlaybackHistory(MediaItem item) async {
+    if (item.path.isEmpty) return;
+    _playbackHistory.removeWhere((e) => e.path == item.path);
+    _playbackHistory.insert(0, PlaybackHistoryEntry.fromMediaItem(item));
+    if (_playbackHistory.length > maxPlaybackHistory) {
+      _playbackHistory.removeRange(maxPlaybackHistory, _playbackHistory.length);
+    }
+    await _savePlaybackHistory();
+    notifyListeners();
+  }
+
+  Future<void> removePlaybackHistoryEntry(String path) async {
+    final before = _playbackHistory.length;
+    _playbackHistory.removeWhere((e) => e.path == path);
+    if (_playbackHistory.length != before) {
+      await _savePlaybackHistory();
+      notifyListeners();
+    }
+  }
+
+  Future<void> clearPlaybackHistory() async {
+    if (_playbackHistory.isEmpty) return;
+    _playbackHistory.clear();
+    await _savePlaybackHistory();
+    notifyListeners();
+  }
+
   Future<void> clearPlaybackPositionsByPrefix(String urlPrefix) async {
     if (urlPrefix.isEmpty) return;
     final beforePos = _playbackPositionsMs.length;
     final beforeDur = _playbackDurationsMs.length;
+    final beforeHist = _playbackHistory.length;
     _playbackPositionsMs.removeWhere((key, _) => key.startsWith(urlPrefix));
     _playbackDurationsMs.removeWhere((key, _) => key.startsWith(urlPrefix));
+    _playbackHistory.removeWhere((e) => e.path.startsWith(urlPrefix));
     if (_playbackPositionsMs.length != beforePos ||
         _playbackDurationsMs.length != beforeDur) {
       await _savePlaybackMaps();
+    }
+    if (_playbackHistory.length != beforeHist) {
+      await _savePlaybackHistory();
+      notifyListeners();
     }
   }
 
@@ -579,6 +708,55 @@ class AppSettings extends ChangeNotifier {
     if (_hwdecMode == mode) return;
     _hwdecMode = mode;
     await _prefs.setString(_keyHwdecMode, mode.mpvValue);
+    notifyListeners();
+  }
+
+  Future<void> setCustomDecodeParamsEnabled(bool enabled) async {
+    if (_customDecodeParamsEnabled == enabled) return;
+    _customDecodeParamsEnabled = enabled;
+    await _prefs.setBool(_keyCustomDecodeParamsEnabled, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeCorrectPts(bool value) async {
+    if (_decodeCorrectPts == value) return;
+    _decodeCorrectPts = value;
+    await _prefs.setBool(_keyDecodeCorrectPts, value);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeHrSeekFramedrop(bool value) async {
+    if (_decodeHrSeekFramedrop == value) return;
+    _decodeHrSeekFramedrop = value;
+    await _prefs.setBool(_keyDecodeHrSeekFramedrop, value);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeAutoSyncRecovery(bool value) async {
+    if (_decodeAutoSyncRecovery == value) return;
+    _decodeAutoSyncRecovery = value;
+    await _prefs.setBool(_keyDecodeAutoSyncRecovery, value);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeAudioOutput(String value) async {
+    if (_decodeAudioOutput == value) return;
+    _decodeAudioOutput = value;
+    await _prefs.setString(_keyDecodeAudioOutput, value);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeVideoSync(String value) async {
+    if (_decodeVideoSync == value) return;
+    _decodeVideoSync = value;
+    await _prefs.setString(_keyDecodeVideoSync, value);
+    notifyListeners();
+  }
+
+  Future<void> setDecodeFramedrop(String value) async {
+    if (_decodeFramedrop == value) return;
+    _decodeFramedrop = value;
+    await _prefs.setString(_keyDecodeFramedrop, value);
     notifyListeners();
   }
 

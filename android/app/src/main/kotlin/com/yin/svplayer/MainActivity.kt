@@ -744,6 +744,7 @@ class MainActivity : FlutterActivity() {
             MediaStore.Video.Media.DATA,
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DURATION,
         )
         val selection = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
@@ -759,6 +760,7 @@ class MainActivity : FlutterActivity() {
                     val dataIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
                     val sizeIdx = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
                     val modIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+                    val durIdx = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
                     while (cursor.moveToNext()) {
                         if (dataIdx < 0) continue
                         val path = cursor.getString(dataIdx) ?: continue
@@ -766,10 +768,12 @@ class MainActivity : FlutterActivity() {
                         val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
                         if (size <= 0L) continue
                         val modSec = if (modIdx >= 0) cursor.getLong(modIdx) else 0L
+                        val durationMs = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
                         results[path] = mapOf(
                             "path" to path,
                             "size" to size,
                             "modifiedMillis" to modSec * 1000L,
+                            "durationMs" to durationMs,
                         )
                     }
                 }

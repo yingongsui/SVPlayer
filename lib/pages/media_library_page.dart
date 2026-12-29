@@ -78,6 +78,8 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   final GlobalKey<SvPlayerViewState> _playerKey = GlobalKey<SvPlayerViewState>();
+  final ValueNotifier<String?> _activeMediaPathNotifier =
+      ValueNotifier<String?>(null);
   List<MediaItem> _items = const [];
   List<StorageVolumeInfo> _volumes = const [];
   MediaItem? _activeMediaItem;
@@ -121,6 +123,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     widget.settings.removeListener(_handleSettingsChanged);
     _searchController.dispose();
     _searchFocusNode.dispose();
+    _activeMediaPathNotifier.dispose();
     _restoreSystemUi();
     super.dispose();
   }
@@ -155,6 +158,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       _activeMediaItem = null;
       _playerAspectRatio = 16 / 9;
     });
+    _activeMediaPathNotifier.value = null;
   }
 
   void _handleSettingsChanged() {
@@ -720,7 +724,14 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     }
   }
 
-  void _openPlayer(MediaItem item, {bool keepFullscreen = false}) {
+  void _openPlayer(
+    MediaItem item, {
+    bool keepFullscreen = false,
+    bool recordHistory = true,
+  }) {
+    if (recordHistory) {
+      widget.settings.recordPlaybackHistory(item).ignore();
+    }
     setState(() {
       _activeMediaItem = item;
       if (!keepFullscreen) {
@@ -728,6 +739,335 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
       }
       _playerAspectRatio = 16 / 9;
     });
+    _activeMediaPathNotifier.value = item.path;
+  }
+
+  Future<void> _playHistoryEntry(PlaybackHistoryEntry entry) async {
+    if (_activeMediaItem?.path == entry.path) return;
+    if (entry.isRemote) {
+      final serverId = entry.webdavServerId;
+      final server = serverId == null
+          ? null
+          : widget.settings.getWebDavServer(serverId);
+      if (server == null) {
+        if (!mounted) return;
+        FloatingPill.show(context, 'WebDAV server was removed');
+        return;
+      }
+      final password =
+          await SecretStore.instance.readWebDavPassword(server.id);
+      if (!mounted) return;
+      final headers = WebDavService.buildAuthHeaders(
+        username: server.username,
+        password: password,
+      );
+      _openPlayer(
+        entry.toMediaItem(
+          httpHeaders: headers,
+          allowSelfSignedTls: server.allowSelfSigned,
+        ),
+        keepFullscreen: _isPlayerFullscreen,
+        recordHistory: false,
+      );
+      return;
+    }
+
+    final exists = await File(entry.path).exists();
+    if (!mounted) return;
+    if (!exists) {
+      FloatingPill.show(context, 'File not found');
+      return;
+    }
+    _openPlayer(
+      entry.toMediaItem(),
+      keepFullscreen: _isPlayerFullscreen,
+      recordHistory: false,
+    );
+  }
+
+  Future<void> _showPlaybackHistoryDrawer() async {
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Dismiss history',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 180),
+      pageBuilder: (dialogContext, _, _) {
+        final screenSize = MediaQuery.sizeOf(dialogContext);
+        final panelWidth = (screenSize.width * 0.6).clamp(220.0, 290.0);
+        final maxPanelHeight = screenSize.height * 0.55;
+        return SafeArea(
+          child: Align(
+            alignment: Alignment.bottomLeft,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 12, 10, 10),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: panelWidth,
+                  maxHeight: maxPanelHeight,
+                ),
+                child: RepaintBoundary(
+                  child: Material(
+                    color: const Color(0xEB0F172A),
+                    elevation: 10,
+                    shadowColor: Colors.black54,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(
+                        color: kSvDodgerBlue.withValues(alpha: 0.45),
+                        width: 1,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([
+                        widget.settings,
+                        _activeMediaPathNotifier,
+                      ]),
+                      builder: (context, _) {
+                        final history = widget.settings.playbackHistory;
+                        final activePath = _activeMediaPathNotifier.value;
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 7, 4, 5),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.history,
+                                    color: kSvDodgerBlue,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      'History (${history.length})',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  if (history.isNotEmpty)
+                                    IconButton(
+                                      tooltip: 'Clear history',
+                                      visualDensity: VisualDensity.compact,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 28,
+                                        minHeight: 28,
+                                      ),
+                                      padding: EdgeInsets.zero,
+                                      onPressed: () => widget.settings
+                                          .clearPlaybackHistory(),
+                                      icon: const Icon(
+                                        Icons.delete_sweep_outlined,
+                                        color: Color(0xFF94A3B8),
+                                        size: 17,
+                                      ),
+                                    ),
+                                  IconButton(
+                                    tooltip: 'Close',
+                                    visualDensity: VisualDensity.compact,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 28,
+                                      minHeight: 28,
+                                    ),
+                                    padding: EdgeInsets.zero,
+                                    onPressed: () =>
+                                        Navigator.of(dialogContext).pop(),
+                                    icon: const Icon(
+                                      Icons.close,
+                                      color: Color(0xFF94A3B8),
+                                      size: 17,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Divider(
+                              height: 1,
+                              color: Colors.white.withValues(alpha: 0.1),
+                            ),
+                            if (history.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 18,
+                                ),
+                                child: Text(
+                                  'No playback history yet',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Color(0xFF94A3B8),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              )
+                            else
+                              Flexible(
+                                child: ListView.separated(
+                                  shrinkWrap: true,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 4),
+                                  itemCount: history.length,
+                                  separatorBuilder: (_, _) =>
+                                      const SizedBox(height: 1),
+                                  itemBuilder: (context, index) {
+                                    final entry = history[index];
+                                    final isCurrent = entry.path == activePath;
+                                    final subParts = <String>[
+                                      if (entry.isRemote) 'WebDAV',
+                                      if (entry.folderName.isNotEmpty)
+                                        entry.folderName,
+                                      if (entry.sizeBytes > 0)
+                                        entry.formattedSize,
+                                      entry.formattedPlayedAt,
+                                    ];
+                                    return Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                      ),
+                                      child: Material(
+                                        color: isCurrent
+                                            ? kSvDodgerBlue.withValues(
+                                                alpha: 0.22,
+                                              )
+                                            : Colors.transparent,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                          side: isCurrent
+                                              ? BorderSide(
+                                                  color: kSvDodgerBlue
+                                                      .withValues(alpha: 0.7),
+                                                )
+                                              : BorderSide.none,
+                                        ),
+                                        clipBehavior: Clip.antiAlias,
+                                        child: InkWell(
+                                          onTap: () => _playHistoryEntry(entry),
+                                          child: Padding(
+                                            padding: const EdgeInsets.fromLTRB(
+                                              8,
+                                              5,
+                                              2,
+                                              5,
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Icon(
+                                                  isCurrent
+                                                      ? Icons
+                                                          .play_circle_filled
+                                                      : (entry.isRemote
+                                                          ? Icons.cloud_outlined
+                                                          : Icons
+                                                              .movie_outlined),
+                                                  size: 16,
+                                                  color: isCurrent
+                                                      ? kSvDodgerBlue
+                                                      : const Color(0xFF94A3B8),
+                                                ),
+                                                const SizedBox(width: 7),
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      Text(
+                                                        entry.name,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          color: isCurrent
+                                                              ? Colors.white
+                                                              : const Color(
+                                                                  0xFFE2E8F0,
+                                                                ),
+                                                          fontSize: 12,
+                                                          height: 1.2,
+                                                          fontWeight: isCurrent
+                                                              ? FontWeight.w600
+                                                              : FontWeight.w500,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(height: 1),
+                                                      Text(
+                                                        subParts.join(' · '),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: const TextStyle(
+                                                          color:
+                                                              Color(0xFF94A3B8),
+                                                          fontSize: 10,
+                                                          height: 1.15,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                IconButton(
+                                                  tooltip: 'Remove',
+                                                  visualDensity:
+                                                      VisualDensity.compact,
+                                                  constraints:
+                                                      const BoxConstraints(
+                                                    minWidth: 24,
+                                                    minHeight: 24,
+                                                  ),
+                                                  padding: EdgeInsets.zero,
+                                                  onPressed: () => widget
+                                                      .settings
+                                                      .removePlaybackHistoryEntry(
+                                                    entry.path,
+                                                  ),
+                                                  icon: const Icon(
+                                                    Icons.close,
+                                                    size: 13,
+                                                    color: Color(0xFF64748B),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+      transitionBuilder: (context, animation, _, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(-1, 0),
+            end: Offset.zero,
+          ).animate(curved),
+          child: child,
+        );
+      },
+    );
   }
 
   List<MediaItem> _activePlaylist() {
@@ -1552,6 +1892,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         inlineMode: true,
         onToggleFullscreen: _togglePlayerFullscreen,
         onClose: _closeInlinePlayer,
+        onOpenHistory: _showPlaybackHistoryDrawer,
         onPrevious: hasPrev ? () => _playAdjacent(-1) : null,
         onNext: hasNext ? () => _playAdjacent(1) : null,
         onCompleted: hasNext ? () => _playAdjacent(1) : null,
@@ -1906,6 +2247,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     final total = folders.length + videos.length;
     final colorScheme = Theme.of(context).colorScheme;
     return ListView.separated(
+      key: PageStorageKey<String>('dav-list:${server.id}:$_webDavDirUrl'),
       itemCount: total,
       separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, index) {
@@ -2017,6 +2359,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     final headers = _webDavHeadersFor(server);
     final total = folders.length + videos.length;
     return GridView.builder(
+      key: PageStorageKey<String>('dav-grid:${server.id}:$_webDavDirUrl'),
       padding: const EdgeInsets.all(12),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 220,
@@ -2092,6 +2435,16 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         final entry = videos[index - folders.length];
         final isCustomExt = customSet.contains(entry.extension);
         final isPlaying = _activeMediaItem?.path == entry.url;
+        final savedDuration = widget.settings.getPlaybackDuration(entry.url);
+        final durationLabel = savedDuration == null
+            ? null
+            : MediaItem.formatDuration(savedDuration);
+        final bitrateLabel = savedDuration == null
+            ? ''
+            : MediaItem.formatBitrate(entry.sizeBytes, savedDuration);
+        final metaLine = bitrateLabel.isNotEmpty
+            ? '${entry.formattedSize} · $bitrateLabel'
+            : entry.formattedSize;
         return InkWell(
           key: ValueKey('dav-file-grid:${entry.url}'),
           borderRadius: BorderRadius.circular(10),
@@ -2131,6 +2484,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                         httpHeaders: headers,
                         allowRemoteFetch: server.fetchRemoteThumbnails,
                         progress: widget.settings.getPlaybackProgress(entry.url),
+                        durationLabel: durationLabel,
                       ),
                       const _SourceCornerBadge(type: _SourceBadgeType.webDav),
                     ],
@@ -2152,7 +2506,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        entry.formattedSize,
+                        metaLine,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -2276,7 +2630,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
   ) {
     final total = webDavRows.length + groups.length + files.length;
     final colorScheme = Theme.of(context).colorScheme;
+    final scope =
+        widget.settings.isFolderView ? (_browsePath ?? 'root') : 'all-files';
     return ListView.separated(
+      key: PageStorageKey<String>('lib-list:$scope'),
       itemCount: total,
       separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, index) {
@@ -2480,7 +2837,10 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
     Set<String> customSet,
   ) {
     final total = webDavRows.length + groups.length + files.length;
+    final scope =
+        widget.settings.isFolderView ? (_browsePath ?? 'root') : 'all-files';
     return GridView.builder(
+      key: PageStorageKey<String>('lib-grid:$scope'),
       padding: const EdgeInsets.all(12),
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 220,
@@ -2693,6 +3053,17 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
         final item = files[localIndex - groups.length];
         final isCustomExt = customSet.contains(item.extension);
         final isPlaying = _activeMediaItem?.path == item.path;
+        final resolvedDuration =
+            item.duration ?? widget.settings.getPlaybackDuration(item.path);
+        final durationLabel = resolvedDuration == null
+            ? null
+            : MediaItem.formatDuration(resolvedDuration);
+        final bitrateLabel = resolvedDuration == null
+            ? ''
+            : MediaItem.formatBitrate(item.sizeBytes, resolvedDuration);
+        final metaLine = bitrateLabel.isNotEmpty
+            ? '${item.formattedSize} · $bitrateLabel'
+            : '${item.folderName} · ${item.formattedSize}';
         return InkWell(
           borderRadius: BorderRadius.circular(10),
           onTap: () => _openPlayer(item),
@@ -2737,6 +3108,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                             item.isRemote && _allowRemoteThumbnailsFor(item),
                         progress:
                             widget.settings.getPlaybackProgress(item.path),
+                        durationLabel: durationLabel,
                       ),
                       _SourceCornerBadge(
                         type: item.isRemote
@@ -2762,7 +3134,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${item.folderName} - ${item.formattedSize}',
+                        metaLine,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

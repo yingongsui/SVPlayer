@@ -161,6 +161,9 @@ class MediaScanner {
         'listMediaStoreVideos',
       );
       if (rawList == null) return;
+      final indexByPath = <String, int>{
+        for (var i = 0; i < results.length; i++) results[i].path: i,
+      };
       for (final entry in rawList) {
         if (entry is! Map<dynamic, dynamic>) continue;
         final rawPath = (entry['path'] as String?) ?? '';
@@ -169,18 +172,30 @@ class MediaScanner {
         if (!matchesExtension(path, extensions)) continue;
         final size = (entry['size'] as num?)?.toInt() ?? 0;
         if (size <= 0) continue;
-        if (!seenPaths.add(path)) continue;
+        final durationMs = (entry['durationMs'] as num?)?.toInt() ?? 0;
+        if (!seenPaths.add(path)) {
+          final existingIndex = indexByPath[path];
+          if (existingIndex != null &&
+              durationMs > 0 &&
+              results[existingIndex].durationMs == null) {
+            results[existingIndex] =
+                results[existingIndex].copyWith(durationMs: durationMs);
+          }
+          continue;
+        }
 
         final modifiedMillis =
             (entry['modifiedMillis'] as num?)?.toInt() ?? 0;
         final modifiedAt = modifiedMillis > 0
             ? DateTime.fromMillisecondsSinceEpoch(modifiedMillis)
             : DateTime.fromMillisecondsSinceEpoch(0);
+        indexByPath[path] = results.length;
         results.add(
           MediaItem.fromStat(
             path: path,
             sizeBytes: size,
             modifiedAt: modifiedAt,
+            durationMs: durationMs > 0 ? durationMs : null,
           ),
         );
       }

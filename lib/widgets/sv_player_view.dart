@@ -33,6 +33,7 @@ class SvPlayerView extends StatefulWidget {
     required this.isFullscreen,
     required this.onToggleFullscreen,
     required this.onClose,
+    this.onOpenHistory,
     this.onAspectRatioChanged,
     this.onPrevious,
     this.onNext,
@@ -45,6 +46,7 @@ class SvPlayerView extends StatefulWidget {
   final bool isFullscreen;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onClose;
+  final VoidCallback? onOpenHistory;
   final ValueChanged<double>? onAspectRatioChanged;
   final VoidCallback? onPrevious;
   final VoidCallback? onNext;
@@ -534,7 +536,8 @@ class SvPlayerViewState extends State<SvPlayerView>
 
   void _startHwHealthMonitor({bool afterSeek = false}) {
     _stopHwHealthMonitor();
-    if (_swFallbackForActiveMedia ||
+    if (!widget.settings.effectiveAutoSyncRecovery ||
+        _swFallbackForActiveMedia ||
         _hwdecMode == HwdecMode.software ||
         (_noCorrectPtsForActiveMedia && _manualDesyncHintShown)) {
       return;
@@ -670,17 +673,22 @@ class SvPlayerViewState extends State<SvPlayerView>
     final gen = generation ?? _loadGeneration;
     final platform = _player.platform;
     if (platform is NativePlayer) {
+      final useCorrectPts = widget.settings.effectiveCorrectPts;
+      _noCorrectPtsForActiveMedia = !useCorrectPts;
       // Prefer AudioTrack over deprecated OpenSL ES (which media_kit defaults to
       // on Android) for tighter A/V clock sync on high-bitrate hwdec streams.
-      await platform.setProperty('ao', 'audiotrack,opensles');
-      await platform.setProperty('video-sync', 'audio');
-      await platform.setProperty('framedrop', 'vo');
+      await platform.setProperty('ao', widget.settings.effectiveAudioOutput);
+      await platform.setProperty('video-sync', widget.settings.effectiveVideoSync);
+      await platform.setProperty('framedrop', widget.settings.effectiveFramedrop);
       await platform.setProperty('autosync', '30');
-      await platform.setProperty('hr-seek-framedrop', 'yes');
+      await platform.setProperty(
+        'hr-seek-framedrop',
+        widget.settings.effectiveHrSeekFramedrop ? 'yes' : 'no',
+      );
       await platform.setProperty('cache-on-disk', 'no');
       await platform.setProperty(
         'correct-pts',
-        _noCorrectPtsForActiveMedia ? 'no' : 'yes',
+        useCorrectPts ? 'yes' : 'no',
       );
       await platform.setProperty(
         'hwdec',
@@ -721,15 +729,16 @@ class SvPlayerViewState extends State<SvPlayerView>
   }
 
   Future<void> _switchHwdecMode(HwdecMode mode) async {
+    final useCorrectPts = widget.settings.effectiveCorrectPts;
     _hwDesyncStrikes = 0;
-    _noCorrectPtsForActiveMedia = false;
+    _noCorrectPtsForActiveMedia = !useCorrectPts;
     _swFallbackForActiveMedia = false;
     _manualDesyncHintShown = false;
     setState(() => _hwdecMode = mode);
     await widget.settings.setHwdecMode(mode);
     final platform = _player.platform;
     if (platform is NativePlayer) {
-      await platform.setProperty('correct-pts', 'yes');
+      await platform.setProperty('correct-pts', useCorrectPts ? 'yes' : 'no');
       await platform.setProperty('hwdec', mode.mpvValue);
     }
     _startHwHealthMonitor();
@@ -1505,16 +1514,9 @@ class SvPlayerViewState extends State<SvPlayerView>
                 child: Row(
                   children: [
                     IconButton(
-                      tooltip: widget.inlineMode && !widget.isFullscreen
-                          ? 'Close player'
-                          : 'Back',
-                      icon: Icon(
-                        widget.inlineMode && !widget.isFullscreen
-                            ? Icons.close
-                            : Icons.arrow_back,
-                        color: Colors.white,
-                      ),
-                      onPressed: widget.onClose,
+                      tooltip: 'History',
+                      icon: const Icon(Icons.history, color: Colors.white),
+                      onPressed: widget.onOpenHistory,
                     ),
                     const Spacer(),
                     IconButton(

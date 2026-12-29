@@ -12,7 +12,7 @@ enum HwdecMode {
   ),
   mediacodecCopy(
     'mediacodec-copy',
-    'Hardware Copy (Copy)',
+    'Hardware Copy (MediaCodec-Copy)',
     'HW + CPU copy; better filter and sync compatibility.',
   ),
   software(
@@ -26,6 +26,22 @@ enum HwdecMode {
   final String mpvValue;
   final String label;
   final String description;
+
+  /// Concise card title for Settings.
+  String get shortTitle => switch (this) {
+        HwdecMode.autoSafe => 'Auto',
+        HwdecMode.mediacodec => 'Hardware',
+        HwdecMode.mediacodecCopy => 'Hardware Copy',
+        HwdecMode.software => 'Software',
+      };
+
+  /// Underlying decoder/strategy subtitle shown beneath [shortTitle].
+  String get decoderSubtitle => switch (this) {
+        HwdecMode.autoSafe => 'Prefer HW',
+        HwdecMode.mediacodec => 'mediacodec',
+        HwdecMode.mediacodecCopy => 'mediacodec-copy',
+        HwdecMode.software => 'FFmpeg (CPU)',
+      };
 
   static HwdecMode fromMpvValue(String? value) {
     for (final mode in HwdecMode.values) {

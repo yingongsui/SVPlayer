@@ -586,6 +586,111 @@ void main() {
       closeTo(0.25, 0.001),
     );
   });
+
+  test('AppSettings records recent 30 playback history items without secrets',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final settings = AppSettings.fromPrefs(prefs);
+
+    for (var i = 0; i < 35; i++) {
+      await settings.recordPlaybackHistory(
+        MediaItem(
+          path: '/storage/emulated/0/Movies/v$i.mp4',
+          name: 'v$i.mp4',
+          extension: 'mp4',
+          sizeBytes: 1024 * (i + 1),
+          modifiedAt: DateTime(2026, 1, 1),
+          folderName: 'Movies',
+        ),
+      );
+    }
+
+    expect(settings.playbackHistory.length, AppSettings.maxPlaybackHistory);
+    expect(settings.playbackHistory.first.name, 'v34.mp4');
+    expect(settings.playbackHistory.last.name, 'v5.mp4');
+
+    // Replaying an older item moves it to the top without duplicating.
+    await settings.recordPlaybackHistory(
+      MediaItem(
+        path: '/storage/emulated/0/Movies/v10.mp4',
+        name: 'v10.mp4',
+        extension: 'mp4',
+        sizeBytes: 1024 * 11,
+        modifiedAt: DateTime(2026, 1, 1),
+        folderName: 'Movies',
+      ),
+    );
+    expect(settings.playbackHistory.length, AppSettings.maxPlaybackHistory);
+    expect(settings.playbackHistory.first.name, 'v10.mp4');
+
+    // Remote WebDAV entry omits headers/passwords and clears by prefix.
+    await settings.recordPlaybackHistory(
+      MediaItem.fromWebDav(
+        url: 'http://nas.local:6008/dav/ep1.mp4',
+        name: 'ep1.mp4',
+        sizeBytes: 2048,
+        modifiedAt: DateTime(2026, 1, 2),
+        folderName: 'dav',
+        httpHeaders: const {'Authorization': 'Basic c2VjcmV0'},
+        webdavServerId: 'dav1',
+      ),
+    );
+    final raw = prefs.getString('playback_history_json') ?? '';
+    expect(raw.contains('c2VjcmV0'), isFalse);
+    expect(raw.contains('Authorization'), isFalse);
+
+    final reloaded = AppSettings.fromPrefs(prefs);
+    expect(reloaded.playbackHistory.first.name, 'ep1.mp4');
+
+    await reloaded.clearPlaybackPositionsByPrefix('http://nas.local:6008/dav/');
+    expect(
+      reloaded.playbackHistory.any((e) => e.name == 'ep1.mp4'),
+      isFalse,
+    );
+
+    await reloaded.removePlaybackHistoryEntry(
+      '/storage/emulated/0/Movies/v10.mp4',
+    );
+    expect(
+      reloaded.playbackHistory.any((e) => e.name == 'v10.mp4'),
+      isFalse,
+    );
+
+    await reloaded.clearPlaybackHistory();
+    expect(reloaded.playbackHistory, isEmpty);
+  });
+
+  test('AppSettings custom decode parameters stay defaulted until enabled',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final settings = AppSettings.fromPrefs(prefs);
+
+    expect(settings.customDecodeParamsEnabled, isFalse);
+    await settings.setDecodeCorrectPts(false);
+    await settings.setDecodeAudioOutput('opensles');
+    await settings.setDecodeVideoSync('display-resample');
+    await settings.setDecodeFramedrop('no');
+    await settings.setDecodeAutoSyncRecovery(false);
+
+    // Master switch off => effective getters stick to built-in defaults.
+    expect(settings.effectiveCorrectPts, isTrue);
+    expect(settings.effectiveAudioOutput, 'audiotrack,opensles');
+    expect(settings.effectiveVideoSync, 'audio');
+    expect(settings.effectiveFramedrop, 'vo');
+    expect(settings.effectiveAutoSyncRecovery, isTrue);
+
+    // Master switch on => user values take effect and persist.
+    await settings.setCustomDecodeParamsEnabled(true);
+    final reloaded = AppSettings.fromPrefs(prefs);
+    expect(reloaded.customDecodeParamsEnabled, isTrue);
+    expect(reloaded.effectiveCorrectPts, isFalse);
+    expect(reloaded.effectiveAudioOutput, 'opensles');
+    expect(reloaded.effectiveVideoSync, 'display-resample');
+    expect(reloaded.effectiveFramedrop, 'no');
+    expect(reloaded.effectiveAutoSyncRecovery, isFalse);
+  });
 }
 
 class _FakeMediaScanner extends MediaScanner {
